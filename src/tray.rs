@@ -1,12 +1,11 @@
 //! Native Windows 11 system tray UI and event-driven device controller.
 //!
-//! Zero polling: state refreshes only on startup, Windows device arrival/removal
-//! (`WM_DEVICECHANGE`), sleep resume (`WM_POWERBROADCAST`), HID++ notifications,
-//! or manual user actions.
+//! Event-driven at idle, with bounded DPI checks after reconnect, resume and profile reload.
 
+use std::collections::HashMap;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -37,10 +36,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPEDWINDOW,
 };
 
-use crate::autostart;
+use crate::{autostart, cli};
+use crate::dpi_restore::{
+    next_check, recovery_decision, should_restore, DpiScope, RecoveryDecision, ScanReason,
+    EDIT_CHECKS_MS, RECOVERY_CHECKS_MS,
+};
 use crate::editor_ui;
-use crate::hidpp::{EventSink, HidppEvent};
-use crate::mouse::{ConnectionStatus, MouseManager, MouseSnapshot};
+use crate::hidpp::{EventSink, HidppEvent, REPORT_LONG, REPORT_SHORT};
+use crate::mouse::{feature, ConnectionStatus, MouseManager, MouseSnapshot};
 use crate::onboard::{LedEffect, ProfileEdit};
 use crate::win_hid::str_to_utf16_z;
 
@@ -49,8 +52,9 @@ const WM_STATE_UPDATED: u32 = WM_APP + 2;
 const WM_HID_EVENT: u32 = WM_APP + 3;
 const WM_OP_FEEDBACK: u32 = WM_APP + 4;
 
-const TIMER_DEBOUNCE_RESCAN: usize = 1;
+const TIMER_HID_RESCAN: usize = 1;
 const TIMER_WAKE_RESCAN: usize = 2;
+const TIMER_USB_RESCAN: usize = 3;
 
 const ID_REFRESH: usize = 1001;
 const ID_AUTOSTART: usize = 1002;
@@ -147,7 +151,8 @@ const RGB_PRESETS: &[(&str, LedEffect)] = &[
 ];
 
 enum WorkerCmd {
-    Rescan { reapply_preferred: bool },
+    Rescan(ScanReason, Instant),
+    Cli(cli::Setting, u32),
     SetDpi(u16),
     SaveDpiOnboard,
     SetReportRate(u32),
@@ -181,11 +186,14 @@ struct AppContext {
     hicon: HICON,
     hdev_notify: HDEVNOTIFY,
     taskbar_created_msg: u32,
+    cli_setting_msg: u32,
+    usb_event: Option<Instant>,
+    wake_event: Option<Instant>,
     snapshot: Arc<Mutex<MouseSnapshot>>,
     selections: MenuSelections,
-    pending_feedback: Arc<Mutex<Option<OpFeedback>>>,
+    pending_feedback: Arc<Mutex<Vec<OpFeedback>>>,
     busy: Arc<AtomicBool>,
-    suppress_hid_until: Arc<Mutex<Instant>>,
+    restore_status: Arc<Mutex<RestoreStatus>>,
     cmd_tx: Sender<WorkerCmd>,
     worker: Option<JoinHandle<()>>,
 }
@@ -389,7 +397,37 @@ fn build_dpi_choices(snap: &MouseSnapshot) -> Vec<u16> {
     choices
 }
 
-fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool) -> (MenuSelections, usize) {
+fn onboard_default_dpi(snap: &MouseSnapshot) -> Option<u16> {
+    let ob = snap.onboard.as_ref().filter(|ob| !ob.is_host_mode())?;
+    let profile = ob.profiles.iter().find(|p| p.sector == ob.active_sector)?;
+    profile.dpi_levels.get(usize::from(profile.default_dpi_index)).copied().filter(|&dpi| dpi > 0)
+}
+
+#[derive(Default)]
+enum RestoreStatus {
+    #[default]
+    Idle,
+    Checking,
+    Failed,
+}
+
+fn restore_label(snap: &MouseSnapshot, status: &RestoreStatus) -> String {
+    let preference = DpiScope::from_snapshot(snap).map(|scope| scope.load());
+    let target = match preference {
+        Some(Ok(Some(dpi))) => format!("{dpi}"),
+        Some(Ok(None)) => "未設定".into(),
+        Some(Err(_)) => "保存値の読み取り失敗".into(),
+        None => "機器・プロファイル情報を取得できません".into(),
+    };
+    let state = match status {
+        RestoreStatus::Checking => "（確認中）",
+        RestoreStatus::Failed => "（自動復元失敗）",
+        RestoreStatus::Idle => "",
+    };
+    format!("復元予定DPI：{target}{state}")
+}
+
+fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &str) -> (MenuSelections, usize) {
     let mut sel = MenuSelections::default();
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
@@ -414,14 +452,10 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool) -> (MenuSe
     append_text(menu, MF_STRING | MF_GRAYED, 0, &status_line);
 
     if snap.status == ConnectionStatus::Connected {
-        if let Some(dpi) = &snap.dpi {
-            append_text(
-                menu,
-                MF_STRING | MF_GRAYED,
-                0,
-                &format!("現在のDPI：{}", dpi.current),
-            );
-        }
+        let current = snap.dpi.as_ref().map(|dpi| dpi.current.to_string()).unwrap_or_else(|| "不明".into());
+        let onboard = onboard_default_dpi(snap).map(|dpi| dpi.to_string()).unwrap_or_else(|| "なし／不明".into());
+        append_text(menu, MF_STRING | MF_GRAYED, 0, &format!("現在のDPI：{current}"));
+        append_text(menu, MF_STRING | MF_GRAYED, 0, &format!("オンボード初期DPI：{onboard}"));
         if let Some(rate) = &snap.report_rate {
             append_text(
                 menu,
@@ -450,6 +484,7 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool) -> (MenuSe
         }
     }
 
+    append_text(menu, MF_STRING | MF_GRAYED, 0, restore);
     append_sep(menu);
 
     // DPI submenu
@@ -465,25 +500,16 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool) -> (MenuSe
                 };
                 append_text(sub, MF_STRING | checked, ID_DPI_BASE + i, &format!("{val} DPI"));
             }
-            if let Some(ob) = &snap.onboard {
-                if !ob.is_host_mode() {
-                    let active_user = ob
-                        .profiles
-                        .iter()
-                        .find(|p| !p.rom && p.sector == ob.active_sector);
-                    if let Some(p) = active_user {
-                        let ob_def = p.dpi_levels.get(usize::from(p.default_dpi_index)).copied();
-                        if ob_def != Some(dpi.current) {
-                            append_sep(sub);
-                            append_text(
-                                sub,
-                                MF_STRING,
-                                ID_SAVE_DPI_ONBOARD,
-                                &format!("現在のDPI ({}) をオンボード初期値に保存", dpi.current),
-                            );
-                        }
-                    }
-                }
+            if snap.onboard.as_ref().is_some_and(|ob| {
+                !ob.is_host_mode() && ob.profiles.iter().any(|p| !p.rom && p.sector == ob.active_sector)
+            }) && onboard_default_dpi(snap) != Some(dpi.current) {
+                append_sep(sub);
+                append_text(
+                    sub,
+                    MF_STRING,
+                    ID_SAVE_DPI_ONBOARD,
+                    &format!("現在のDPI ({}) をオンボード初期値に保存", dpi.current),
+                );
             }
             let title = str_to_utf16_z("DPI変更");
             unsafe { AppendMenuW(menu, MF_POPUP, sub as usize, title.as_ptr()) };
@@ -682,94 +708,187 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool) -> (MenuSe
 
 fn post_feedback(
     hwnd_raw: usize,
-    pending_feedback: &Arc<Mutex<Option<OpFeedback>>>,
+    pending_feedback: &Arc<Mutex<Vec<OpFeedback>>>,
     ok: bool,
     message: String,
 ) {
     if let Ok(mut guard) = pending_feedback.lock() {
-        *guard = Some(OpFeedback { ok, message });
+        guard.push(OpFeedback { ok, message });
     }
     unsafe { PostMessageW(hwnd_raw as HWND, WM_OP_FEEDBACK, 0, 0) };
 }
 
-fn mark_write_settled(suppress_hid_until: &Arc<Mutex<Instant>>) {
-    if let Ok(mut until) = suppress_hid_until.lock() {
-        *until = Instant::now() + Duration::from_millis(900);
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum HidNotice {
+    TransportGone(String),
+    Receiver { path: String, index: u8, link_up: bool },
+    Feature { path: String, index: u8, feature: u8 },
+}
+
+fn hid_notice(event: HidppEvent) -> Option<HidNotice> {
+    match event {
+        HidppEvent::TransportGone { path } => Some(HidNotice::TransportGone(path)),
+        HidppEvent::Notification { path, report } => match report.as_slice() {
+            [REPORT_SHORT, index @ 1..=6, 0x40, ..] => {
+                Some(HidNotice::Receiver { path, index: *index, link_up: false })
+            }
+            // HID++ 1.0 connection notification: bit 6 means link not established.
+            [REPORT_SHORT, index @ 1..=6, 0x41, _, flags, ..] => {
+                Some(HidNotice::Receiver { path, index: *index, link_up: flags & 0x40 == 0 })
+            }
+            [REPORT_LONG, index, feature, ..] => {
+                Some(HidNotice::Feature { path, index: *index, feature: *feature })
+            }
+            _ => None,
+        },
     }
 }
 
-fn preferred_dpi_path() -> std::path::PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    base.join("GProTray").join("preferred_dpi.txt")
-}
-
-fn load_preferred_dpi() -> Option<u16> {
-    std::fs::read_to_string(preferred_dpi_path())
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&d| d > 0)
-}
-
-fn save_preferred_dpi(dpi: u16) {
-    let path = preferred_dpi_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, dpi.to_string());
-}
-
-fn clear_preferred_dpi() {
-    let _ = std::fs::remove_file(preferred_dpi_path());
-}
-
-fn apply_preferred_dpi_if_needed(
-    mgr: &mut MouseManager,
-    mut snap: MouseSnapshot,
-    suppress_hid_until: &Arc<Mutex<Instant>>,
-) -> MouseSnapshot {
-    if snap.status != ConnectionStatus::Connected {
-        return snap;
-    }
-    let Some(pref) = load_preferred_dpi() else {
-        return snap;
-    };
-    if snap.dpi.as_ref().is_some_and(|d| d.current != pref) {
-        if let Ok(updated) = mgr.set_dpi(pref) {
-            mark_write_settled(suppress_hid_until);
-            snap = updated;
+impl HidNotice {
+    fn concerns_connection(&self, snap: &MouseSnapshot) -> bool {
+        let connected = snap.status == ConnectionStatus::Connected;
+        match self {
+            Self::TransportGone(path) => !connected || *path == snap.transport_path,
+            Self::Receiver { path, index, .. } => {
+                !connected || (*path == snap.transport_path && *index == snap.device_index)
+            }
+            Self::Feature { .. } => false,
         }
     }
-    snap
+
+    fn is_reconnect(&self, before: &MouseSnapshot, after: &MouseSnapshot) -> bool {
+        match self {
+            Self::Receiver { path, index, link_up: true } => {
+                *path == after.transport_path && *index == after.device_index
+            }
+            Self::TransportGone(path) => *path == before.transport_path && *path == after.transport_path,
+            _ => false,
+        }
+    }
+
+    fn is_feature(&self, snap: &MouseSnapshot, ids: &[u16]) -> bool {
+        match self {
+            Self::Feature { path, index, feature } => {
+                *path == snap.transport_path && *index == snap.device_index
+                    && ids.iter().any(|id| snap.features.get(id).is_some_and(|f| f.index == *feature))
+            }
+            _ => false,
+        }
+    }
+}
+
+struct Recovery {
+    started: Instant,
+    attempt: usize,
+    scope: Option<DpiScope>,
+    edit_target: Option<u16>,
+    previous_match: bool,
+    refresh_profiles: bool,
+}
+
+impl Recovery {
+    fn new(started: Instant, scope: Option<DpiScope>, edit_target: Option<u16>) -> Self {
+        Self { started, attempt: 0, scope, edit_target, previous_match: false, refresh_profiles: false }
+    }
+
+    fn delays(&self) -> &'static [u64] {
+        if self.edit_target.is_some() { EDIT_CHECKS_MS } else { RECOVERY_CHECKS_MS }
+    }
+
+    fn remaining(&self) -> Duration {
+        Duration::from_millis(self.delays()[self.attempt]).saturating_sub(self.started.elapsed())
+    }
+}
+
+fn publish_snapshot(hwnd: usize, shared: &Mutex<MouseSnapshot>, snap: MouseSnapshot) {
+    if let Ok(mut state) = shared.lock() {
+        *state = snap;
+    }
+    unsafe { PostMessageW(hwnd as HWND, WM_STATE_UPDATED, 0, 0) };
+}
+
+fn set_restore_status(shared: &Mutex<RestoreStatus>, status: RestoreStatus) {
+    if let Ok(mut state) = shared.lock() {
+        *state = status;
+    }
+}
+
+fn check_recovery(
+    mgr: &mut MouseManager,
+    state: &mut Recovery,
+    hwnd: usize,
+    snapshot: &Mutex<MouseSnapshot>,
+) -> Result<bool, String> {
+    let final_check = state.attempt + 1 == state.delays().len();
+    let mut sample = mgr.read_live_dpi();
+    if !final_check && (sample.is_err() || sample.as_ref().is_ok_and(|(_, scope)| scope.is_none())) {
+        publish_snapshot(hwnd, snapshot, mgr.scan_and_read());
+        sample = mgr.read_live_dpi();
+    }
+    let (snap, scope) = sample.map_err(|e| e.to_string())?;
+    let current = snap.dpi.as_ref().map(|dpi| dpi.current).ok_or("現在の DPI を取得できません")?;
+    let initial = onboard_default_dpi(&snap);
+    publish_snapshot(hwnd, snapshot, snap);
+    let scope = scope.ok_or("マウスまたはプロファイルを識別できません")?;
+    if state.scope.as_ref().is_some_and(|previous| *previous != scope) {
+        return Ok(true);
+    }
+    state.scope = Some(scope.clone());
+    let target = match state.edit_target {
+        Some(dpi) => dpi,
+        None => match scope.load().map_err(|e| format!("保存 DPI の読み取りに失敗しました: {e}"))? {
+            Some(dpi) => dpi,
+            None => return Ok(true),
+        },
+    };
+
+    let deadline = Duration::from_millis(*state.delays().last().expect("recovery checks"));
+    let final_check = final_check || state.started.elapsed() >= deadline;
+    match recovery_decision(current, target, state.previous_match, final_check, initial) {
+        RecoveryDecision::Wait => {
+            state.previous_match = true;
+            Ok(false)
+        }
+        RecoveryDecision::Finish => Ok(true),
+        RecoveryDecision::Unstable => {
+            Err(format!("DPI の安定を確認できませんでした (期待: {target}, 実際: {current})"))
+        }
+        RecoveryDecision::Apply => {
+            let updated = match mgr.set_scoped_dpi(target, Some(&scope)) {
+                Ok(snap) => snap,
+                Err(e) => {
+                    publish_snapshot(hwnd, snapshot, mgr.scan_and_read());
+                    return Err(e.to_string());
+                }
+            };
+            state.previous_match = true;
+            publish_snapshot(hwnd, snapshot, updated);
+            Ok(false)
+        }
+    }
 }
 
 fn spawn_worker(
     hwnd: HWND,
     snapshot: Arc<Mutex<MouseSnapshot>>,
-    pending_feedback: Arc<Mutex<Option<OpFeedback>>>,
+    pending_feedback: Arc<Mutex<Vec<OpFeedback>>>,
     busy: Arc<AtomicBool>,
-    suppress_hid_until: Arc<Mutex<Instant>>,
+    restore_status: Arc<Mutex<RestoreStatus>>,
     rx: Receiver<WorkerCmd>,
+    tx: Sender<WorkerCmd>,
 ) -> JoinHandle<()> {
     let hwnd_raw = hwnd as usize;
-    let suppress_in_sink = suppress_hid_until.clone();
-    let sink: EventSink = Arc::new(move |ev| {
-        if let Ok(until) = suppress_in_sink.lock() {
-            if Instant::now() < *until {
-                if matches!(ev, HidppEvent::Notification { .. }) {
-                    return;
+    let notices = Arc::new(Mutex::new(HashMap::new()));
+    let sink_notices = notices.clone();
+    let sink: EventSink = Arc::new(move |event| {
+        if let Some(event) = hid_notice(event) {
+            if let Ok(mut pending) = sink_notices.lock() {
+                let schedule = pending.is_empty();
+                pending.insert(event, Instant::now());
+                if schedule && unsafe { PostMessageW(hwnd_raw as HWND, WM_HID_EVENT, 0, 0) } == 0 {
+                    let _ = tx.send(WorkerCmd::Rescan(ScanReason::Hid, Instant::now()));
                 }
             }
-        }
-        let relevant = match &ev {
-            HidppEvent::TransportGone { .. } => true,
-            HidppEvent::Notification { report, .. } => {
-                report.len() >= 3 && (report[2] == 0x41 || report[0] == 0x11)
-            }
-        };
-        if relevant {
-            unsafe { PostMessageW(hwnd_raw as HWND, WM_HID_EVENT, 0, 0) };
         }
     });
 
@@ -777,66 +896,177 @@ fn spawn_worker(
         .name("gpro-worker".into())
         .spawn(move || {
             let mut mgr = MouseManager::new_with_notifications(sink);
-            let scanned = mgr.scan_and_read();
-            let initial = apply_preferred_dpi_if_needed(&mut mgr, scanned, &suppress_hid_until);
-            let mut was_connected = initial.status == ConnectionStatus::Connected;
-            if let Ok(mut guard) = snapshot.lock() {
-                *guard = initial;
-            }
-            unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+            let mut recovery: Option<Recovery> = None;
+            let mut startup = Some(WorkerCmd::Rescan(ScanReason::Startup, Instant::now()));
+            let mut last_user_dpi_change = None;
+            loop {
+                let cmd = if let Some(cmd) = startup.take() {
+                    Some(cmd)
+                } else if let Some(state) = recovery.as_ref() {
+                    let remaining = state.remaining();
+                    if remaining.is_zero() {
+                        None
+                    } else {
+                        match rx.recv_timeout(remaining) {
+                            Ok(cmd) => Some(cmd),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(cmd) => Some(cmd),
+                        Err(_) => break,
+                    }
+                };
 
-            while let Ok(cmd) = rx.recv() {
+                busy.store(true, Ordering::SeqCst);
+                let Some(cmd) = cmd else {
+                    let state = recovery.as_mut().expect("recovery timer");
+                    let result = check_recovery(&mut mgr, state, hwnd_raw, &snapshot);
+                    if result.is_err() {
+                        state.previous_match = false;
+                    }
+                    let refresh_profiles = state.refresh_profiles;
+                    let next = next_check(state.delays(), state.attempt, state.started.elapsed());
+                    match (result, next) {
+                        (Ok(true), _) => {
+                            recovery = None;
+                            set_restore_status(&restore_status, RestoreStatus::Idle);
+                            if refresh_profiles {
+                                publish_snapshot(hwnd_raw, &snapshot, mgr.scan_and_read());
+                            }
+                        }
+                        (_, Some(attempt)) => state.attempt = attempt,
+                        (result, None) => {
+                            recovery = None;
+                            set_restore_status(&restore_status, RestoreStatus::Failed);
+                            let reason = result.err().unwrap_or_else(|| "制限時間内に DPI が安定しませんでした".into());
+                            post_feedback(hwnd_raw, &pending_feedback, false, format!("DPI 自動復元失敗: {reason}"));
+                        }
+                    }
+                    busy.store(false, Ordering::SeqCst);
+                    continue;
+                };
                 if matches!(cmd, WorkerCmd::Shutdown) {
                     mgr.clear_transports();
                     break;
                 }
-                busy.store(true, Ordering::SeqCst);
+                if matches!(cmd, WorkerCmd::SetDpi(_) | WorkerCmd::SaveDpiOnboard | WorkerCmd::SetProfile(_)
+                    | WorkerCmd::SetOnboardMode(_)
+                    | WorkerCmd::Cli(cli::Setting::Dpi { .. }, _))
+                {
+                    recovery = None;
+                    set_restore_status(&restore_status, RestoreStatus::Idle);
+                }
                 match cmd {
-                    WorkerCmd::Rescan { reapply_preferred } => {
-                        let mut snap = mgr.scan_and_read();
-                        let now_connected = snap.status == ConnectionStatus::Connected;
-                        if (reapply_preferred || !was_connected) && now_connected {
-                            snap = apply_preferred_dpi_if_needed(
-                                &mut mgr,
-                                snap,
-                                &suppress_hid_until,
-                            );
+                    WorkerCmd::Rescan(mut reason, mut occurred) => {
+                        let before = snapshot.lock().map(|s| s.clone()).unwrap_or_default();
+                        if reason == ScanReason::Resume
+                            && last_user_dpi_change.is_none_or(|change| occurred > change)
+                            && before.status != ConnectionStatus::Disconnected
+                        {
+                            // Try the cached target first. The receiver and profile reads can
+                            // become ready at different times after Windows resumes.
+                            let mut state = Recovery::new(occurred, None, None);
+                            state.refresh_profiles = true;
+                            recovery = Some(state);
+                            set_restore_status(&restore_status, RestoreStatus::Checking);
+                            busy.store(false, Ordering::SeqCst);
+                            continue;
                         }
-                        if let Ok(mut guard) = snapshot.lock() {
-                            *guard = snap;
+                        let batch = if reason == ScanReason::Hid {
+                            notices.lock().map(|mut pending| std::mem::take(&mut *pending)).unwrap_or_default()
+                        } else {
+                            HashMap::new()
+                        };
+                        if let Some(latest) = batch.iter()
+                            .filter(|(notice, _)| notice.concerns_connection(&before))
+                            .map(|(_, time)| *time)
+                            .max()
+                        {
+                            reason = ScanReason::Receiver;
+                            occurred = latest;
                         }
-                        unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                        let full_scan = reason != ScanReason::Hid
+                            || (before.status != ConnectionStatus::Connected && !batch.is_empty())
+                            || batch.keys().any(|notice| {
+                                notice.is_feature(&before, &[feature::ONBOARD_PROFILES, feature::REPORT_RATE, feature::EXTENDED_REPORT_RATE])
+                            });
+                        let snap = if full_scan {
+                            Some(mgr.scan_and_read())
+                        } else if batch.keys().any(|notice| {
+                            notice.is_feature(&before, &[feature::ADJUSTABLE_DPI, feature::EXTENDED_DPI])
+                        }) {
+                            mgr.read_live_dpi().ok().map(|(snap, _)| snap)
+                        } else {
+                            None
+                        };
+                        if let Some(snap) = snap {
+                            let reconnected = batch.iter().any(|(notice, time)| {
+                                last_user_dpi_change.is_none_or(|change| *time > change)
+                                    && notice.is_reconnect(&before, &snap)
+                            });
+                            let scope = DpiScope::from_snapshot(&snap);
+                            if recovery.is_none() && DpiScope::from_snapshot(&before) != scope {
+                                set_restore_status(&restore_status, RestoreStatus::Idle);
+                            }
+                            let new_target = scope.as_ref().is_some_and(|scope| {
+                                recovery.as_ref().and_then(|state| state.scope.as_ref())
+                                    .is_some_and(|old| old != scope)
+                            });
+                            if last_user_dpi_change.is_none_or(|change| occurred > change)
+                                && (snap.status != ConnectionStatus::Disconnected || before.status == ConnectionStatus::Connected)
+                                && should_restore(reason, &before, &snap, reconnected)
+                                && (recovery.is_none() || reason == ScanReason::Resume || new_target)
+                            {
+                                recovery = Some(Recovery::new(Instant::now(), scope, None));
+                                set_restore_status(&restore_status, RestoreStatus::Checking);
+                            }
+                            publish_snapshot(hwnd_raw, &snapshot, snap);
+                        }
+                    }
+                    WorkerCmd::Cli(setting, reply) => {
+                        publish_snapshot(hwnd_raw, &snapshot, mgr.scan_and_read());
+                        let result = match setting {
+                            cli::Setting::Dpi { dpi, persistent } => mgr.set_user_dpi(dpi, persistent),
+                            cli::Setting::Rate(hz) => mgr.set_report_rate(hz),
+                        };
+                        let ok = result.is_ok();
+                        if ok && matches!(setting, cli::Setting::Dpi { .. }) {
+                            last_user_dpi_change = Some(Instant::now());
+                        }
+                        match result {
+                            Ok(snap) => publish_snapshot(hwnd_raw, &snapshot, snap),
+                            Err(error) => {
+                                publish_snapshot(hwnd_raw, &snapshot, mgr.scan_and_read());
+                                post_feedback(hwnd_raw, &pending_feedback, false, format!("CLI 設定変更に失敗しました: {error}"));
+                            }
+                        }
+                        cli::reply(reply, ok);
                     }
                     WorkerCmd::SaveDpiOnboard => {
                         let res = mgr.save_current_dpi_to_onboard();
-                        mark_write_settled(&suppress_hid_until);
                         match res {
                             Ok(snap) => {
-                                if let Some(dpi) = snap.dpi.as_ref().map(|d| d.current) {
-                                    save_preferred_dpi(dpi);
-                                }
-                                let dpi_txt = snap
-                                    .dpi
-                                    .as_ref()
-                                    .map(|d| d.current.to_string())
-                                    .unwrap_or_default();
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
-                                post_feedback(
-                                    hwnd_raw,
-                                    &pending_feedback,
-                                    true,
-                                    format!("現在のDPI ({dpi_txt}) をオンボード初期値に保存しました。"),
-                                );
+                                last_user_dpi_change = Some(Instant::now());
+                                let dpi = snap.dpi.as_ref().map(|d| d.current).unwrap_or_default();
+                                let saved = DpiScope::from_snapshot(&snap)
+                                    .zip(onboard_default_dpi(&snap))
+                                    .map(|(scope, dpi)| scope.save(dpi));
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
+                                let (ok, message) = match saved {
+                                    Some(Err(error)) => (
+                                        false,
+                                        format!("オンボード初期値は {dpi} DPI に変更されましたが、復元 DPI の保存に失敗しました: {error}"),
+                                    ),
+                                    _ => (true, format!("現在のDPI ({dpi}) をオンボード初期値に保存しました。")),
+                                };
+                                post_feedback(hwnd_raw, &pending_feedback, ok, message);
                             }
                             Err(e) => {
                                 let snap = mgr.scan_and_read();
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -847,15 +1077,11 @@ fn spawn_worker(
                         }
                     }
                     WorkerCmd::SetDpi(dpi) => {
-                        let res = mgr.set_dpi(dpi);
-                        mark_write_settled(&suppress_hid_until);
+                        let res = mgr.set_user_dpi(dpi, true);
                         match res {
                             Ok(snap) => {
-                                save_preferred_dpi(dpi);
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                last_user_dpi_change = Some(Instant::now());
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -865,10 +1091,7 @@ fn spawn_worker(
                             }
                             Err(e) => {
                                 let snap = mgr.scan_and_read();
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -880,13 +1103,9 @@ fn spawn_worker(
                     }
                     WorkerCmd::SetReportRate(hz) => {
                         let res = mgr.set_report_rate(hz);
-                        mark_write_settled(&suppress_hid_until);
                         match res {
                             Ok(snap) => {
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -896,10 +1115,7 @@ fn spawn_worker(
                             }
                             Err(e) => {
                                 let snap = mgr.scan_and_read();
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -911,20 +1127,16 @@ fn spawn_worker(
                     }
                     WorkerCmd::SetProfile(sector) => {
                         let res = mgr.set_active_profile(sector);
-                        mark_write_settled(&suppress_hid_until);
                         match res {
                             Ok(snap) => {
-                                clear_preferred_dpi();
+                                last_user_dpi_change = Some(Instant::now());
                                 let label = snap
                                     .onboard
                                     .as_ref()
                                     .and_then(|o| o.profiles.iter().find(|p| p.sector == sector))
                                     .map(|p| format!("スロット {}", p.slot))
                                     .unwrap_or_else(|| format!("0x{sector:04X}"));
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -934,10 +1146,7 @@ fn spawn_worker(
                             }
                             Err(e) => {
                                 let snap = mgr.scan_and_read();
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -949,14 +1158,10 @@ fn spawn_worker(
                     }
                     WorkerCmd::SetOnboardMode(host_mode) => {
                         let res = mgr.set_onboard_mode(host_mode);
-                        mark_write_settled(&suppress_hid_until);
                         match res {
                             Ok(snap) => {
-                                clear_preferred_dpi();
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                last_user_dpi_change = Some(Instant::now());
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -966,10 +1171,7 @@ fn spawn_worker(
                             }
                             Err(e) => {
                                 let snap = mgr.scan_and_read();
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -981,13 +1183,9 @@ fn spawn_worker(
                     }
                     WorkerCmd::SetSlotEnabled(slot, enabled) => {
                         let res = mgr.set_slot_enabled(slot, enabled);
-                        mark_write_settled(&suppress_hid_until);
                         match res {
                             Ok(snap) => {
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 let st = if enabled { "有効化" } else { "無効化" };
                                 post_feedback(
                                     hwnd_raw,
@@ -998,10 +1196,7 @@ fn spawn_worker(
                             }
                             Err(e) => {
                                 let snap = mgr.scan_and_read();
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -1012,17 +1207,32 @@ fn spawn_worker(
                         }
                     }
                     WorkerCmd::SaveProfile { slot, enable, edit } => {
-                        let res = mgr
-                            .save_profile_edit(edit)
-                            .and_then(|_| mgr.set_slot_enabled(slot, enable));
-                        mark_write_settled(&suppress_hid_until);
+                        let res = mgr.save_profile_edit(edit).and_then(|(snap, outcome, preserve)| {
+                            if outcome.reloaded {
+                                last_user_dpi_change = Some(Instant::now());
+                                recovery = None;
+                                set_restore_status(&restore_status, RestoreStatus::Idle);
+                            }
+                            let preference = snap.unit_id.as_deref()
+                                .and_then(|id| DpiScope::new(id, 1, outcome.sector))
+                                .zip(outcome.changed_default_dpi)
+                                .map(|(scope, dpi)| scope.save(dpi))
+                                .transpose();
+                            if let Some((scope, dpi)) = DpiScope::from_snapshot(&snap).zip(preserve) {
+                                let mut state = Recovery::new(Instant::now(), Some(scope), Some(dpi));
+                                state.previous_match = snap.dpi.as_ref().is_some_and(|d| d.current == dpi);
+                                recovery = Some(state);
+                                set_restore_status(&restore_status, RestoreStatus::Checking);
+                            }
+                            let updated = mgr.set_slot_enabled(slot, enable)?;
+                            preference.map_err(|error| crate::hidpp::Error::Other(format!(
+                                "スロット設定は保存されましたが、復元 DPI の保存に失敗しました: {error}"
+                            )))?;
+                            Ok(updated)
+                        });
                         match res {
                             Ok(snap) => {
-                                clear_preferred_dpi();
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -1032,10 +1242,7 @@ fn spawn_worker(
                             }
                             Err(e) => {
                                 let snap = mgr.scan_and_read();
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -1048,13 +1255,9 @@ fn spawn_worker(
                     WorkerCmd::SetRgb(effect) => {
                         let label = effect.label();
                         let res = mgr.set_simple_rgb(effect);
-                        mark_write_settled(&suppress_hid_until);
                         match res {
                             Ok(snap) => {
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -1064,10 +1267,7 @@ fn spawn_worker(
                             }
                             Err(e) => {
                                 let snap = mgr.scan_and_read();
-                                if let Ok(mut guard) = snapshot.lock() {
-                                    *guard = snap;
-                                }
-                                unsafe { PostMessageW(hwnd_raw as HWND, WM_STATE_UPDATED, 0, 0) };
+                                publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
@@ -1079,9 +1279,6 @@ fn spawn_worker(
                     }
                     WorkerCmd::Shutdown => unreachable!(),
                 }
-                was_connected = snapshot
-                    .lock()
-                    .is_ok_and(|s| s.status == ConnectionStatus::Connected);
                 busy.store(false, Ordering::SeqCst);
             }
         })
@@ -1094,7 +1291,7 @@ fn handle_command(hwnd: HWND, cmd_id: usize) {
             with_ctx(|ctx| {
                 let _ = ctx
                     .cmd_tx
-                    .send(WorkerCmd::Rescan { reapply_preferred: false });
+                    .send(WorkerCmd::Rescan(ScanReason::Manual, Instant::now()));
             });
         }
         ID_SAVE_DPI_ONBOARD => {
@@ -1198,6 +1395,12 @@ fn handle_command(hwnd: HWND, cmd_id: usize) {
     }
 }
 
+fn queue_scan(reason: ScanReason, occurred: Instant) {
+    with_ctx(|ctx| {
+        let _ = ctx.cmd_tx.send(WorkerCmd::Rescan(reason, occurred));
+    });
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1214,24 +1417,39 @@ unsafe extern "system" fn wnd_proc(
         return 0;
     }
 
+    let cli_request = with_ctx(|ctx| {
+        (ctx.cli_setting_msg != 0 && msg == ctx.cli_setting_msg).then(|| {
+            match (u32::try_from(wparam), cli::Setting::decode(lparam as usize)) {
+                (Ok(thread_id), Some(setting)) if thread_id != 0 => {
+                    ctx.cmd_tx.send(WorkerCmd::Cli(setting, thread_id)).is_ok()
+                }
+                _ => false,
+            }
+        })
+    }).flatten();
+    if let Some(accepted) = cli_request {
+        return isize::from(accepted);
+    }
+
     match msg {
         WM_CREATE => 0,
         WM_TRAY_CALLBACK => {
             let ev = (lparam as u32) & 0xFFFF;
             if ev == WM_CONTEXTMENU || ev == NIN_SELECT {
-                let (snap, is_busy) = with_ctx(|ctx| {
+                let (snap, is_busy, restore) = with_ctx(|ctx| {
                     let s = ctx.snapshot.lock().map(|s| s.clone()).unwrap_or_default();
                     let b = ctx.busy.load(Ordering::SeqCst);
-                    (s, b)
+                    let label = ctx.restore_status.lock().map(|status| restore_label(&s, &status)).unwrap_or_default();
+                    (s, b, label)
                 })
                 .unwrap_or_default();
-                let (sel, cmd_id) = show_context_menu(hwnd, &snap, is_busy);
+                let (sel, cmd_id) = show_context_menu(hwnd, &snap, is_busy, &restore);
                 with_ctx(|ctx| {
                     ctx.selections = sel;
                     if cmd_id == 0 && !is_busy && snap.status == ConnectionStatus::Sleeping {
                         let _ = ctx
                             .cmd_tx
-                            .send(WorkerCmd::Rescan { reapply_preferred: true });
+                            .send(WorkerCmd::Rescan(ScanReason::Manual, Instant::now()));
                     }
                 });
                 if cmd_id > 0 {
@@ -1255,64 +1473,67 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_OP_FEEDBACK => {
-            KillTimer(hwnd, TIMER_DEBOUNCE_RESCAN);
             let feedback = with_ctx(|ctx| {
                 ctx.pending_feedback
                     .lock()
                     .ok()
-                    .and_then(|mut g| g.take())
-                    .map(|fb| (ctx.hicon, fb))
+                    .map(|mut g| (ctx.hicon, std::mem::take(&mut *g)))
             })
             .flatten();
-            if let Some((hicon, fb)) = feedback {
-                let title = if fb.ok {
-                    "GProTray"
-                } else {
-                    "GProTray エラー"
-                };
-                show_balloon(hwnd, hicon, title, &fb.message, !fb.ok);
+            if let Some((hicon, feedback)) = feedback {
+                for fb in feedback {
+                    let title = if fb.ok { "GProTray" } else { "GProTray エラー" };
+                    show_balloon(hwnd, hicon, title, &fb.message, !fb.ok);
+                }
             }
             0
         }
         WM_HID_EVENT => {
-            let suppressed = with_ctx(|ctx| {
-                ctx.busy.load(Ordering::SeqCst)
-                    || ctx
-                        .suppress_hid_until
-                        .lock()
-                        .is_ok_and(|u| Instant::now() < *u)
-            })
-            .unwrap_or(false);
-            if !suppressed {
-                SetTimer(hwnd, TIMER_DEBOUNCE_RESCAN, 450, None);
+            if SetTimer(hwnd, TIMER_HID_RESCAN, 450, None) == 0 {
+                queue_scan(ScanReason::Hid, Instant::now());
             }
             0
         }
         WM_DEVICECHANGE => {
             let ev = wparam as u32;
             if ev == DBT_DEVICEARRIVAL || ev == DBT_DEVICEREMOVECOMPLETE {
-                SetTimer(hwnd, TIMER_DEBOUNCE_RESCAN, 600, None);
+                let occurred = Instant::now();
+                let pending = with_ctx(|ctx| ctx.usb_event.replace(occurred).is_some()).unwrap_or(false);
+                if !pending && SetTimer(hwnd, TIMER_USB_RESCAN, 600, None) == 0 {
+                    with_ctx(|ctx| ctx.usb_event.take());
+                    queue_scan(ScanReason::Usb, occurred);
+                }
             }
             0
         }
         WM_POWERBROADCAST => {
             let ev = wparam as u32;
             if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
-                SetTimer(hwnd, TIMER_WAKE_RESCAN, 1200, None);
+                let occurred = Instant::now();
+                let pending = with_ctx(|ctx| ctx.wake_event.replace(occurred).is_some()).unwrap_or(false);
+                if !pending && SetTimer(hwnd, TIMER_WAKE_RESCAN, 100, None) == 0 {
+                    with_ctx(|ctx| ctx.wake_event.take());
+                    queue_scan(ScanReason::Resume, occurred);
+                }
             }
             0
         }
         WM_TIMER => {
+            let (reason, occurred) = match wparam {
+                TIMER_HID_RESCAN => (ScanReason::Hid, Some(Instant::now())),
+                TIMER_USB_RESCAN => (ScanReason::Usb, with_ctx(|ctx| ctx.usb_event.take()).flatten()),
+                TIMER_WAKE_RESCAN => (ScanReason::Resume, with_ctx(|ctx| ctx.wake_event.take()).flatten()),
+                _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+            };
             KillTimer(hwnd, wparam);
-            with_ctx(|ctx| {
-                let _ = ctx
-                    .cmd_tx
-                    .send(WorkerCmd::Rescan { reapply_preferred: true });
-            });
+            if let Some(occurred) = occurred {
+                queue_scan(reason, occurred);
+            }
             0
         }
         WM_DESTROY => {
-            KillTimer(hwnd, TIMER_DEBOUNCE_RESCAN);
+            KillTimer(hwnd, TIMER_HID_RESCAN);
+            KillTimer(hwnd, TIMER_USB_RESCAN);
             KillTimer(hwnd, TIMER_WAKE_RESCAN);
             if let Some(lock) = CTX.get() {
                 if let Ok(mut guard) = lock.lock() {
@@ -1341,7 +1562,7 @@ unsafe extern "system" fn wnd_proc(
 
 pub fn run() -> i32 {
     let hinst = unsafe { GetModuleHandleW(null()) };
-    let class_name = str_to_utf16_z("GProTrayHiddenWindow");
+    let class_name = str_to_utf16_z(cli::WINDOW_CLASS);
 
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -1403,17 +1624,18 @@ pub fn run() -> i32 {
 
     let hicon = create_tray_icon();
     let snapshot = Arc::new(Mutex::new(MouseSnapshot::default()));
-    let pending_feedback = Arc::new(Mutex::new(None));
+    let pending_feedback = Arc::new(Mutex::new(Vec::new()));
     let busy = Arc::new(AtomicBool::new(false));
-    let suppress_hid_until = Arc::new(Mutex::new(Instant::now()));
+    let restore_status = Arc::new(Mutex::new(RestoreStatus::Idle));
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let worker = spawn_worker(
         hwnd,
         snapshot.clone(),
         pending_feedback.clone(),
         busy.clone(),
-        suppress_hid_until.clone(),
+        restore_status.clone(),
         cmd_rx,
+        cmd_tx.clone(),
     );
 
     let ctx = AppContext {
@@ -1421,11 +1643,14 @@ pub fn run() -> i32 {
         hicon,
         hdev_notify,
         taskbar_created_msg,
+        cli_setting_msg: cli::setting_message(),
+        usb_event: None,
+        wake_event: None,
         snapshot: snapshot.clone(),
         selections: MenuSelections::default(),
         pending_feedback,
         busy,
-        suppress_hid_until,
+        restore_status,
         cmd_tx,
         worker: Some(worker),
     };
@@ -1450,4 +1675,29 @@ pub fn run() -> i32 {
     }
 
     0
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_link_up_for_the_selected_mouse_can_signal_reconnection() {
+        let selected = MouseSnapshot {
+            status: ConnectionStatus::Connected,
+            transport_path: "receiver".into(),
+            device_index: 2,
+            ..Default::default()
+        };
+        let notice = |slot, flags| hid_notice(HidppEvent::Notification {
+            path: "receiver".into(),
+            report: vec![REPORT_SHORT, slot, 0x41, 0, flags, 0, 0],
+        }).unwrap();
+        assert!(notice(2, 0).is_reconnect(&selected, &selected));
+        assert!(!notice(2, 0x40).is_reconnect(&selected, &selected));
+        assert!(!notice(1, 0).concerns_connection(&selected));
+        assert!(HidNotice::TransportGone("receiver".into()).concerns_connection(&selected));
+        assert!(!HidNotice::TransportGone("other".into()).concerns_connection(&selected));
+    }
 }

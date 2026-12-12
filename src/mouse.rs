@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+use crate::dpi_restore::DpiScope;
 use crate::hidpp::{
     Error, EventSink, Result, Transport, DIRECT_INDEX, HIDPP_LONG_USAGE, HIDPP_SHORT_USAGE,
     HIDPP_USAGE_PAGE,
@@ -369,48 +370,59 @@ impl MouseManager {
         Ok((tr, snap))
     }
 
-    pub fn set_dpi(&mut self, dpi: u16) -> Result<MouseSnapshot> {
+    /// Refreshes the selected profile and live DPI using cached feature indices.
+    pub fn read_live_dpi(&mut self) -> Result<(MouseSnapshot, Option<DpiScope>)> {
         let (tr, mut snap) = self.connected_target()?;
-        let info = snap
-            .dpi
-            .as_ref()
-            .ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
-        validate_dpi(info, dpi)?;
-
-        let dev_idx = snap.device_index;
-        let [xh, xl] = dpi.to_be_bytes();
-
-        if let Some(f) = snap.features.get(&feature::EXTENDED_DPI) {
-            let cur = tr.request20(dev_idx, f.index, 5, &[0], TIMEOUT)?;
-            let lod = cur.get(9).copied().unwrap_or(0);
-            tr.request20(dev_idx, f.index, 6, &[0, xh, xl, xh, xl, lod], TIMEOUT)?;
-            let rb = tr.request20(dev_idx, f.index, 5, &[0], TIMEOUT)?;
-            let actual = be16(rb[1], rb[2]);
-            if actual != dpi {
-                return Err(Error::Other(format!(
-                    "DPI読み戻し不一致 (期待: {dpi}, 実際: {actual})"
-                )));
+        let idx = snap.device_index;
+        let dpi = snap.dpi.as_mut().ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
+        dpi.current = read_current_dpi(tr, idx, &snap.features, dpi.feature_id)?;
+        let scope = if let Some(f) = snap.features.get(&feature::ONBOARD_PROFILES) {
+            let (mode, sector) = onboard::read_active_profile(tr, idx, f.index)?;
+            if let Some(ob) = snap.onboard.as_mut() {
+                ob.mode = mode;
+                ob.active_sector = sector;
             }
-        } else if let Some(f) = snap.features.get(&feature::ADJUSTABLE_DPI) {
-            tr.request20(dev_idx, f.index, 3, &[0, xh, xl], TIMEOUT)?;
-            let rb = tr.request20(dev_idx, f.index, 2, &[0], TIMEOUT)?;
-            let actual = be16(rb[1], rb[2]);
-            if actual != dpi {
-                return Err(Error::Other(format!(
-                    "DPI読み戻し不一致 (期待: {dpi}, 実際: {actual})"
-                )));
-            }
+            snap.unit_id.as_deref().and_then(|id| DpiScope::new(id, mode, sector))
         } else {
-            return Err(Error::Unsupported(feature::ADJUSTABLE_DPI));
-        }
+            None
+        };
+        self.last_connected = Some(snap.clone());
+        Ok((snap, scope))
+    }
 
-        snap.warnings.clear();
-        snap.dpi = read_dpi(tr, dev_idx, &snap.features, &mut snap.warnings);
-        if let Some(f) = snap.features.get(&feature::ONBOARD_PROFILES) {
-            if let Ok(ob) = onboard::read_snapshot(tr, dev_idx, f.index) {
-                snap.onboard = Some(ob);
+    pub fn set_user_dpi(&mut self, dpi: u16, persistent: bool) -> Result<MouseSnapshot> {
+        if !persistent {
+            return self.set_scoped_dpi(dpi, None);
+        }
+        let (_, scope) = self.read_live_dpi()?;
+        let Some(scope) = scope else {
+            self.set_scoped_dpi(dpi, None)?;
+            return Err(Error::Other("DPI は変更されましたが、保存先となる機器・プロファイルを識別できません".into()));
+        };
+        let snap = self.set_scoped_dpi(dpi, Some(&scope))?;
+        scope.save(dpi).map_err(|e| Error::Other(format!("DPI は変更されましたが保存に失敗しました: {e}")))?;
+        Ok(snap)
+    }
+
+    /// Checks identity and profile from the device before any automatic write.
+    pub fn set_scoped_dpi(&mut self, dpi: u16, expected: Option<&DpiScope>) -> Result<MouseSnapshot> {
+        let (tr, mut snap) = self.connected_target()?;
+        let idx = snap.device_index;
+        if let Some(expected) = expected {
+            let info = snap.features.get(&feature::DEVICE_INFO)
+                .ok_or(Error::Unsupported(feature::DEVICE_INFO))?;
+            let profile = snap.features.get(&feature::ONBOARD_PROFILES)
+                .ok_or(Error::Unsupported(feature::ONBOARD_PROFILES))?;
+            let unit = tr.request20(idx, info.index, 0, &[], TIMEOUT)?;
+            let (mode, sector) = onboard::read_active_profile(tr, idx, profile.index)?;
+            if DpiScope::new(&format_unit_id(&unit), mode, sector).as_ref() != Some(expected) {
+                return Err(Error::Other("DPI変更前にマウスまたはプロファイルが切り替わりました".into()));
             }
         }
+        let info = snap.dpi.as_mut().ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
+        validate_dpi(info, dpi)?;
+        write_dpi_verified(tr, idx, &snap.features, info.feature_id, dpi)?;
+        info.current = dpi;
         self.last_connected = Some(snap.clone());
         Ok(snap)
     }
@@ -549,7 +561,10 @@ impl MouseManager {
         Ok(snap)
     }
 
-    pub fn save_profile_edit(&mut self, edit: ProfileEdit) -> Result<MouseSnapshot> {
+    pub fn save_profile_edit(
+        &mut self,
+        edit: ProfileEdit,
+    ) -> Result<(MouseSnapshot, onboard::ProfileEditOutcome, Option<u16>)> {
         let (tr, mut snap) = self.connected_target()?;
         let dev_idx = snap.device_index;
         let feat_idx = snap
@@ -567,14 +582,22 @@ impl MouseManager {
             .map(|d| (d.min, d.max))
             .unwrap_or((100, 25600));
 
-        onboard::apply_profile_edit(tr, dev_idx, feat_idx, led_feat_idx, &edit, dpi_min, dpi_max)?;
-
+        let previous_dpi = snap.dpi.as_ref().and_then(|d| {
+            read_current_dpi(tr, dev_idx, &snap.features, d.feature_id).ok()
+        });
+        let outcome = onboard::apply_profile_edit(tr, dev_idx, feat_idx, led_feat_idx, &edit, dpi_min, dpi_max)?;
+        let preserve = previous_dpi.filter(|_| outcome.reloaded && outcome.changed_default_dpi.is_none());
         snap.warnings.clear();
+        if let (Some(dpi), Some(info)) = (preserve, &snap.dpi) {
+            if let Err(error) = write_dpi_verified(tr, dev_idx, &snap.features, info.feature_id, dpi) {
+                snap.warnings.push(format!("編集中の DPI を復元できませんでした: {error}"));
+            }
+        }
         snap.dpi = read_dpi(tr, dev_idx, &snap.features, &mut snap.warnings);
         snap.report_rate = read_report_rate(tr, dev_idx, &snap.features, &mut snap.warnings);
         snap.onboard = Some(onboard::read_snapshot(tr, dev_idx, feat_idx)?);
         self.last_connected = Some(snap.clone());
-        Ok(snap)
+        Ok((snap, outcome, preserve))
     }
 
     pub fn set_simple_rgb(&mut self, effect: LedEffect) -> Result<MouseSnapshot> {
@@ -610,7 +633,7 @@ impl MouseManager {
             .dpi
             .as_ref()
             .ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
-        let current_dpi = dpi_info.current;
+        let current_dpi = read_current_dpi(tr, dev_idx, &snap.features, dpi_info.feature_id)?;
         let (dpi_min, dpi_max) = (dpi_info.min, dpi_info.max);
         let feat_idx = snap
             .features
@@ -626,10 +649,10 @@ impl MouseManager {
             dpi_min,
             dpi_max,
         )?;
-        let _ = restore_live_dpi(tr, dev_idx, &snap.features, current_dpi);
+        write_dpi_verified(tr, dev_idx, &snap.features, dpi_info.feature_id, current_dpi)?;
 
         snap.warnings.clear();
-        snap.dpi = read_dpi(tr, dev_idx, &snap.features, &mut snap.warnings);
+        snap.dpi.as_mut().expect("DPI feature was checked").current = current_dpi;
         snap.onboard = Some(onboard::read_snapshot(tr, dev_idx, feat_idx)?);
         self.last_connected = Some(snap.clone());
         Ok(snap)
@@ -650,6 +673,40 @@ fn ensure_receiver_notifications(tr: &Transport) {
             let _ = tr.register10(0x80, 0x00, [r[0], r[1] | wanted, r[2]], PROBE_TIMEOUT);
         }
     }
+}
+
+fn read_current_dpi(
+    tr: &Transport,
+    dev_idx: u8,
+    features: &BTreeMap<u16, FeatureEntry>,
+    feature_id: u16,
+) -> Result<u16> {
+    let feature = features.get(&feature_id).ok_or(Error::Unsupported(feature_id))?;
+    let function = if feature_id == feature::EXTENDED_DPI { 5 } else { 2 };
+    let data = tr.request20(dev_idx, feature.index, function, &[0], TIMEOUT)?;
+    Ok(be16(data[1], data[2]))
+}
+
+fn write_dpi_verified(
+    tr: &Transport,
+    dev_idx: u8,
+    features: &BTreeMap<u16, FeatureEntry>,
+    feature_id: u16,
+    dpi: u16,
+) -> Result<()> {
+    let feature = features.get(&feature_id).ok_or(Error::Unsupported(feature_id))?;
+    let [hi, lo] = dpi.to_be_bytes();
+    if feature_id == feature::EXTENDED_DPI {
+        let current = tr.request20(dev_idx, feature.index, 5, &[0], TIMEOUT)?;
+        tr.request20(dev_idx, feature.index, 6, &[0, hi, lo, hi, lo, current[9]], TIMEOUT)?;
+    } else {
+        tr.request20(dev_idx, feature.index, 3, &[0, hi, lo], TIMEOUT)?;
+    }
+    let actual = read_current_dpi(tr, dev_idx, features, feature_id)?;
+    if actual != dpi {
+        return Err(Error::Other(format!("DPI読み戻し不一致 (期待: {dpi}, 実際: {actual})")));
+    }
+    Ok(())
 }
 
 fn restore_live_dpi(
@@ -717,6 +774,10 @@ fn read_receiver_paired_slots(tr: &Transport) -> HashMap<u8, (u16, String)> {
     out
 }
 
+fn format_unit_id(data: &[u8]) -> String {
+    format!("{:02x}{:02x}{:02x}{:02x}", data[1], data[2], data[3], data[4])
+}
+
 fn read_connected_device(
     tr: &Transport,
     iface: &HidInterfaceInfo,
@@ -751,17 +812,24 @@ fn read_connected_device(
             );
             if let Ok(cnt) = tr.request20(idx, fset_idx, 0, &[], TIMEOUT) {
                 for i in 1..=cnt[0] {
-                    if let Ok(fr) = tr.request20(idx, fset_idx, 1, &[i], TIMEOUT) {
-                        let fid = be16(fr[0], fr[1]);
-                        snap.features.insert(
-                            fid,
-                            FeatureEntry {
-                                id: fid,
-                                index: i,
-                                flags: fr[2],
-                                version: fr[3],
-                            },
-                        );
+                    match tr.request20(idx, fset_idx, 1, &[i], TIMEOUT) {
+                        Ok(fr) => {
+                            let fid = be16(fr[0], fr[1]);
+                            snap.features.insert(
+                                fid,
+                                FeatureEntry {
+                                    id: fid,
+                                    index: i,
+                                    flags: fr[2],
+                                    version: fr[3],
+                                },
+                            );
+                        }
+                        Err(error @ (Error::Timeout | Error::Disconnected | Error::Io(_))) => {
+                            snap.warnings.push(format!("FeatureSet の取得を中断しました: {error}"));
+                            break;
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -800,10 +868,7 @@ fn read_connected_device(
     if let Some(f) = snap.features.get(&feature::DEVICE_INFO) {
         if let Ok(r0) = tr.request20(idx, f.index, 0, &[], TIMEOUT) {
             let entity_count = r0[0];
-            snap.unit_id = Some(format!(
-                "{:02x}{:02x}{:02x}{:02x}",
-                r0[1], r0[2], r0[3], r0[4]
-            ));
+            snap.unit_id = Some(format_unit_id(&r0));
             snap.model_ids = parse_model_ids(&r0);
             for ei in 0..entity_count {
                 if let Ok(rf) = tr.request20(idx, f.index, 1, &[ei], TIMEOUT) {

@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod cli;
+mod dpi_restore;
 mod editor_ui;
 mod hidpp;
 mod mouse;
@@ -8,18 +10,16 @@ mod onboard;
 mod tray;
 mod win_hid;
 
-use std::ptr::null;
 use std::sync::Arc;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use mouse::{ConnectionStatus, MouseManager};
-use win_hid::str_to_utf16_z;
+use cli::{HidOwner, Setting};
 
 fn print_memory_stats() {
     unsafe {
@@ -141,79 +141,88 @@ fn run_probe() -> i32 {
     }
 }
 
-fn run_set_dpi(dpi: u16) -> i32 {
-    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-    let mut mgr = MouseManager::new(Arc::new(|_| {}));
-    let _ = mgr.scan_and_read();
-    match mgr.set_dpi(dpi) {
-        Ok(snap) => {
-            let actual = snap.dpi.as_ref().map(|d| d.current);
-            println!("DPI set & verified: target={dpi}, readback={actual:?}");
+fn run_cli_setting(setting: Setting) -> i32 {
+    let result = match HidOwner::acquire() {
+        Ok(Some(_owner)) => {
+            let mut mgr = MouseManager::new(Arc::new(|_| {}));
+            mgr.scan_and_read();
+            match setting {
+                Setting::Dpi { dpi, persistent } => mgr.set_user_dpi(dpi, persistent),
+                Setting::Rate(hz) => mgr.set_report_rate(hz),
+            }.map(|_| true).map_err(|error| error.to_string())
+        }
+        Ok(None) => cli::forward(setting).map_err(str::to_string),
+        Err(error) => Err(error.to_string()),
+    };
+    match result {
+        Ok(true) => {
+            match setting {
+                Setting::Dpi { dpi, persistent } => {
+                    println!("DPI set & verified: target={dpi}, readback=Some({dpi})");
+                    if persistent {
+                        println!("DPI saved for the current mouse and profile.");
+                    }
+                }
+                Setting::Rate(hz) => println!("Report rate set & verified: target={hz} Hz, readback=Some({hz}) Hz"),
+            }
             0
         }
-        Err(e) => {
-            eprintln!("Failed to set DPI {dpi}: {e}");
+        Ok(false) => {
+            eprintln!("常駐アプリで設定変更に失敗しました。トレイ通知を確認してください。");
+            1
+        }
+        Err(error) => {
+            eprintln!("設定変更に失敗しました: {error}");
             1
         }
     }
 }
 
-fn run_set_rate(hz: u32) -> i32 {
-    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-    let mut mgr = MouseManager::new(Arc::new(|_| {}));
-    let _ = mgr.scan_and_read();
-    match mgr.set_report_rate(hz) {
-        Ok(snap) => {
-            let actual = snap.report_rate.as_ref().map(|r| r.current_hz);
-            println!("Report rate set & verified: target={hz} Hz, readback={actual:?} Hz");
-            0
-        }
-        Err(e) => {
-            eprintln!("Failed to set report rate {hz} Hz: {e}");
-            1
-        }
+fn run() -> i32 {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--probe") {
+        return match HidOwner::acquire() {
+            Ok(Some(_owner)) => run_probe(),
+            Ok(None) => {
+                unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+                eprintln!("--probe を実行するには常駐アプリを終了してください。");
+                1
+            }
+            Err(error) => {
+                unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+                eprintln!("{error}");
+                1
+            }
+        };
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--set-dpi" || a == "--set-dpi-persistent") {
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+        let value = args.get(pos + 1).and_then(|s| s.parse::<u16>().ok()).filter(|&dpi| dpi != 0);
+        return match value {
+            Some(dpi) => run_cli_setting(Setting::Dpi { dpi, persistent: args[pos] == "--set-dpi-persistent" }),
+            None => {
+                eprintln!("Usage: gpro-tray [--set-dpi | --set-dpi-persistent] <DPI>");
+                2
+            }
+        };
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--set-rate") {
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+        return match args.get(pos + 1).and_then(|s| s.parse::<u32>().ok()) {
+            Some(hz) => run_cli_setting(Setting::Rate(hz)),
+            None => {
+                eprintln!("Usage: gpro-tray --set-rate <HZ>");
+                2
+            }
+        };
+    }
+    match HidOwner::acquire() {
+        Ok(Some(_owner)) => tray::run(),
+        Ok(None) => 0,
+        Err(_) => 1,
     }
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--probe") {
-        std::process::exit(run_probe());
-    }
-    if let Some(pos) = args.iter().position(|a| a == "--set-dpi") {
-        let val = args.get(pos + 1).and_then(|s| s.parse::<u16>().ok());
-        match val {
-            Some(dpi) => std::process::exit(run_set_dpi(dpi)),
-            None => {
-                unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-                eprintln!("Usage: gpro-tray --set-dpi <DPI>");
-                std::process::exit(2);
-            }
-        }
-    }
-    if let Some(pos) = args.iter().position(|a| a == "--set-rate") {
-        let val = args.get(pos + 1).and_then(|s| s.parse::<u32>().ok());
-        match val {
-            Some(hz) => std::process::exit(run_set_rate(hz)),
-            None => {
-                unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-                eprintln!("Usage: gpro-tray --set-rate <HZ>");
-                std::process::exit(2);
-            }
-        }
-    }
-
-    let mutex_name = str_to_utf16_z("Local\\GProTray_SingleInstance_Mutex");
-    let hmutex = unsafe { CreateMutexW(null(), 1, mutex_name.as_ptr()) };
-    if hmutex.is_null() {
-        std::process::exit(1);
-    }
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        unsafe { CloseHandle(hmutex) };
-        std::process::exit(0);
-    }
-
-    let code = tray::run();
-    unsafe { CloseHandle(hmutex) };
-    std::process::exit(code);
+    std::process::exit(run());
 }

@@ -2,9 +2,7 @@
 //! Opens devices with `FILE_SHARE_READ | FILE_SHARE_WRITE` so tools like
 //! WirelessBattery can share the same HID interfaces without exclusive lock conflicts.
 
-use std::ffi::OsString;
 use std::io;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -50,14 +48,11 @@ pub struct HidInterfaceInfo {
 
 fn utf16_z_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    OsString::from_wide(&buf[..end]).to_string_lossy().into_owned()
+    String::from_utf16_lossy(&buf[..end])
 }
 
 pub fn str_to_utf16_z(s: &str) -> Vec<u16> {
-    OsString::from(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Enumerates all present Logitech (`VID 0x046D`) HID interfaces.

@@ -574,6 +574,15 @@ fn read_sector(
     Ok(out)
 }
 
+pub fn read_active_profile(t: &Transport, dev_idx: u8, feat_idx: u8) -> Result<(u8, u16)> {
+    let mode = t.request20(dev_idx, feat_idx, func::GET_MODE, &[], TIMEOUT)?[0];
+    if mode == 2 {
+        return Ok((mode, 0));
+    }
+    let active = t.request20(dev_idx, feat_idx, func::GET_ACTIVE_PROFILE, &[], TIMEOUT)?;
+    Ok((mode, u16::from_be_bytes([active[0], active[1]])))
+}
+
 pub fn read_snapshot(t: &Transport, dev_idx: u8, feat_idx: u8) -> Result<OnboardSnapshot> {
     let gi = t.request20(dev_idx, feat_idx, func::GET_INFO, &[], TIMEOUT)?;
     let info = OnboardInfo {
@@ -589,13 +598,7 @@ pub fn read_snapshot(t: &Transport, dev_idx: u8, feat_idx: u8) -> Result<Onboard
         various_info: gi[10],
     };
 
-    let mode = t
-        .request20(dev_idx, feat_idx, func::GET_MODE, &[], TIMEOUT)?
-        .first()
-        .copied()
-        .unwrap_or(0);
-    let active_raw = t.request20(dev_idx, feat_idx, func::GET_ACTIVE_PROFILE, &[], TIMEOUT)?;
-    let active_sector = u16::from_be_bytes([active_raw[0], active_raw[1]]);
+    let (mode, active_sector) = read_active_profile(t, dev_idx, feat_idx)?;
     let active_dpi_index = t
         .request20(dev_idx, feat_idx, func::GET_ACTIVE_DPI_INDEX, &[], TIMEOUT)
         .ok()
@@ -951,6 +954,22 @@ pub fn set_slot_enabled(
     Ok(())
 }
 
+pub struct ProfileEditOutcome {
+    pub sector: u16,
+    pub changed_default_dpi: Option<u16>,
+    pub reloaded: bool,
+}
+
+fn changed_default_dpi(original: &[u8], patched: &[u8]) -> Option<u16> {
+    let default_dpi = |data: &[u8]| {
+        let offset = 3 + 2 * usize::from(data[1].min(4));
+        u16::from_le_bytes([data[offset], data[offset + 1]])
+    };
+    let previous = default_dpi(original);
+    let updated = default_dpi(patched);
+    (original[1] != patched[1] || previous != updated).then_some(updated)
+}
+
 pub fn apply_profile_edit(
     t: &Transport,
     dev_idx: u8,
@@ -959,7 +978,7 @@ pub fn apply_profile_edit(
     edit: &ProfileEdit,
     dpi_min: u16,
     dpi_max: u16,
-) -> Result<()> {
+) -> Result<ProfileEditOutcome> {
     let gi = t.request20(dev_idx, feat_idx, func::GET_INFO, &[], TIMEOUT)?;
     let profile_count = gi[3];
     let button_count = usize::from(gi[5]);
@@ -983,14 +1002,15 @@ pub fn apply_profile_edit(
 
     let original = read_sector(t, dev_idx, feat_idx, sector, sector_size)?;
     let patched = patch_profile_sector_full(&original, edit, dpi_min, dpi_max, button_count)?;
-    if patched != original {
-        save_backup(sector, &original)?;
-        write_sector_verified(t, dev_idx, feat_idx, sector, &patched, &original)?;
+    if patched == original {
+        return Ok(ProfileEditOutcome { sector, changed_default_dpi: None, reloaded: false });
     }
+    save_backup(sector, &original)?;
+    write_sector_verified(t, dev_idx, feat_idx, sector, &patched, &original)?;
 
-    let active_raw = t.request20(dev_idx, feat_idx, func::GET_ACTIVE_PROFILE, &[], TIMEOUT)?;
-    let active_sector = u16::from_be_bytes([active_raw[0], active_raw[1]]);
-    if active_sector == sector {
+    let (mode, active_sector) = read_active_profile(t, dev_idx, feat_idx)?;
+    let reloaded = mode == 1 && active_sector == sector;
+    if reloaded {
         t.request20(
             dev_idx,
             feat_idx,
@@ -1006,7 +1026,7 @@ pub fn apply_profile_edit(
             let _ = release_led_sw_control(t, dev_idx, lf);
         }
     }
-    Ok(())
+    Ok(ProfileEditOutcome { sector, changed_default_dpi: changed_default_dpi(&original, &patched), reloaded })
 }
 
 /// Releases `0x8070` ColorLedEffects software control so onboard profile LEDs display immediately.
@@ -1296,6 +1316,24 @@ mod tests {
         assert_eq!(parsed.leds.len(), 2);
         assert_eq!(parsed.leds[0], LedEffect::Fixed { r: 0x00, g: 0xD4, b: 0xFF });
         assert_eq!(parsed.leds[1], LedEffect::Off);
+    }
+
+    #[test]
+    fn only_the_edited_default_stage_changes_the_restore_preference() {
+        let mut original = [0u8; 13];
+        original[3..5].copy_from_slice(&800u16.to_le_bytes());
+        original[5..7].copy_from_slice(&1600u16.to_le_bytes());
+
+        let mut patched = original;
+        assert_eq!(changed_default_dpi(&original, &patched), None);
+        patched[5..7].copy_from_slice(&1200u16.to_le_bytes());
+        assert_eq!(changed_default_dpi(&original, &patched), None);
+        patched[1] = 1;
+        assert_eq!(changed_default_dpi(&original, &patched), Some(1200));
+
+        patched = original;
+        patched[3..5].copy_from_slice(&1000u16.to_le_bytes());
+        assert_eq!(changed_default_dpi(&original, &patched), Some(1000));
     }
 
     #[test]
