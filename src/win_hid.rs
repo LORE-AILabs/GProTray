@@ -16,7 +16,8 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HIDD_ATTRIBUTES, HIDP_CAPS,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    CloseHandle, GetLastError, ERROR_INVALID_FUNCTION, ERROR_IO_PENDING, ERROR_NOT_SUPPORTED,
+    ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -208,6 +209,17 @@ pub fn enumerate_logitech_hid() -> Vec<HidInterfaceInfo> {
     out
 }
 
+fn check_write_length(written: u32, expected: usize) -> io::Result<()> {
+    if written as usize == expected {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            format!("HID report transfer length: {written}/{expected}"),
+        ))
+    }
+}
+
 pub struct HidHandle {
     handle: HANDLE,
 }
@@ -258,46 +270,40 @@ impl HidHandle {
         };
 
         let result = if ok != 0 {
-            Ok(())
+            check_write_length(written, len)
         } else {
             let err = unsafe { GetLastError() };
             if err == ERROR_IO_PENDING {
                 let wait = unsafe { WaitForSingleObject(ev, timeout_ms) };
-                if wait == WAIT_OBJECT_0 {
-                    let done =
-                        unsafe { GetOverlappedResult(self.handle, &ov, &mut written, 0) };
-                    if done != 0 && written as usize == buf.len() {
-                        Ok(())
-                    } else {
-                        Err(io::Error::last_os_error())
-                    }
-                } else {
-                    unsafe {
-                        CancelIoEx(self.handle, &ov);
-                        GetOverlappedResult(self.handle, &ov, &mut written, 1);
-                    }
-                    Err(io::Error::new(io::ErrorKind::TimedOut, "HID write timed out"))
+                if wait != WAIT_OBJECT_0 {
+                    unsafe { CancelIoEx(self.handle, &ov) };
                 }
+                // Cancellation races completion. Keep the buffer and OVERLAPPED alive
+                // until Windows reports the final result, and never send again here.
+                let done = unsafe { GetOverlappedResult(self.handle, &ov, &mut written, 1) };
+                if done != 0 {
+                    check_write_length(written, len)
+                } else {
+                    let err = unsafe { GetLastError() };
+                    if wait != WAIT_OBJECT_0 && err == ERROR_OPERATION_ABORTED {
+                        Err(io::Error::new(io::ErrorKind::TimedOut, "HID write cancelled"))
+                    } else {
+                        Err(io::Error::from_raw_os_error(err as i32))
+                    }
+                }
+            } else if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) {
+                // The driver rejected WriteFile before starting a transfer.
+                let sent = unsafe {
+                    HidD_SetOutputReport(self.handle, buf.as_mut_ptr().cast(), len as u32)
+                };
+                if sent != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
             } else {
                 Err(io::Error::from_raw_os_error(err as i32))
             }
         };
 
         unsafe { CloseHandle(ev) };
-
-        if result.is_ok() {
-            return Ok(());
-        }
-
-        // Fallback to HidD_SetOutputReport if WriteFile was rejected.
-        let set_ok = unsafe {
-            HidD_SetOutputReport(self.handle, buf.as_mut_ptr() as *mut _, buf.len() as u32)
-        };
-        if set_ok != 0 {
-            Ok(())
-        } else {
-            result
-        }
+        result
     }
 
     /// Reads one HID input report, cancelling immediately if `stop_event` is signaled.
@@ -392,5 +398,17 @@ impl Drop for WinEvent {
         if !self.handle.is_null() {
             unsafe { CloseHandle(self.handle) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_reports_are_errors_even_when_the_io_succeeds() {
+        assert!(check_write_length(20, 20).is_ok());
+        assert!(check_write_length(19, 20).is_err());
+        assert!(check_write_length(0, 20).is_err());
     }
 }

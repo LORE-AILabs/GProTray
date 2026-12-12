@@ -26,7 +26,8 @@ extern "system" {
 
 use crate::onboard::{
     button_presets, decode_button_label, format_key_combo, g_pro_button_slot_name,
-    named_hid_keys, ButtonPreset, OnboardProfile, OnboardSnapshot, ProfileEdit,
+    named_hid_keys, validate_profile_dpis, ButtonPreset, OnboardProfile, OnboardSnapshot, ProfileEdit,
+    ProfileReadStatus,
 };
 use crate::win_hid::str_to_utf16_z;
 
@@ -66,15 +67,15 @@ const ID_CANCEL_BTN: usize = 191;
 
 const RATES: [u32; 4] = [1000, 500, 250, 125];
 
-pub type SaveCallback = Box<dyn Fn(u8, bool, ProfileEdit) + Send + 'static>;
+pub type SaveCallback = Box<dyn Fn(ProfileEdit) + Send + 'static>;
 
 struct EditorState {
     hwnd: HWND,
     user_profiles: Vec<OnboardProfile>,
     active_sector: u16,
-    dpi_min: u16,
-    dpi_max: u16,
+    supported_dpis: Vec<u16>,
     slot_combo: HWND,
+    save_button: HWND,
     enable_check: HWND,
     name_edit: HWND,
     rate_combo: HWND,
@@ -185,7 +186,9 @@ fn load_slot_into_controls(st: &mut EditorState, idx: usize) {
     };
 
     let is_active = p.sector == st.active_sector;
+    let can_edit = p.read_status == ProfileReadStatus::Ready;
     unsafe {
+        EnableWindow(st.save_button, i32::from(can_edit));
         SendMessageW(
             st.enable_check,
             BM_SETCHECK,
@@ -193,7 +196,7 @@ fn load_slot_into_controls(st: &mut EditorState, idx: usize) {
             0,
         );
         // Active slot must stay enabled while active
-        EnableWindow(st.enable_check, if is_active { 0 } else { 1 });
+        EnableWindow(st.enable_check, i32::from(can_edit && !is_active));
     }
 
     set_text(st.name_edit, p.name.as_deref().unwrap_or(""));
@@ -205,7 +208,7 @@ fn load_slot_into_controls(st: &mut EditorState, idx: usize) {
     combo_set_sel(st.rate_combo, rate_idx);
 
     for i in 0..5 {
-        let val = p.dpi_levels.get(i).map(|d| d.to_string()).unwrap_or_default();
+        let val = p.dpi_levels[i].map(|d| d.to_string()).unwrap_or_default();
         set_text(st.dpi_edits[i], &val);
     }
 
@@ -281,7 +284,7 @@ fn apply_custom_key_to_button(st: &mut EditorState) {
 }
 
 fn handle_save(hwnd: HWND) {
-    let validation: Result<(u8, bool, ProfileEdit), String> = (|| {
+    let validation: Result<ProfileEdit, String> = (|| {
         let guard = EDITOR
             .lock()
             .map_err(|_| "内部状態ロックエラー".to_string())?;
@@ -294,6 +297,10 @@ fn handle_save(hwnd: HWND) {
             .get(slot_idx)
             .ok_or_else(|| "対象スロットが見つかりません".to_string())?;
 
+        if let Some(issue) = prof.read_status.issue() {
+            return Err(format!("スロット {} を編集できません ({issue})", prof.slot));
+        }
+
         let enabled =
             unsafe { SendMessageW(st.enable_check, BM_GETCHECK, 0, 0) } as usize == BST_CHECKED;
         let name_txt = get_text(st.name_edit);
@@ -302,32 +309,17 @@ fn handle_save(hwnd: HWND) {
         let rate_idx = combo_get_sel(st.rate_combo).unwrap_or(0);
         let report_rate_hz = RATES.get(rate_idx).copied().unwrap_or(1000);
 
-        let mut dpi_levels = Vec::new();
+        let mut dpi_levels = [None; 5];
         for (i, edit) in st.dpi_edits.iter().enumerate() {
-            let s = get_text(*edit);
-            if s.is_empty() {
-                continue;
-            }
-            match s.parse::<u16>() {
-                Ok(v) if v >= st.dpi_min && v <= st.dpi_max => dpi_levels.push(v),
-                _ => {
-                    return Err(format!(
-                        "DPIステージ {} は {}〜{} の数値で入力してください。",
-                        i + 1,
-                        st.dpi_min,
-                        st.dpi_max
-                    ));
-                }
+            let text = get_text(*edit);
+            if !text.is_empty() {
+                dpi_levels[i] = Some(text.parse::<u16>()
+                    .map_err(|_| format!("DPIステージ {} は数値で入力してください。", i + 1))?);
             }
         }
-        if dpi_levels.is_empty() {
-            return Err("少なくとも1つのDPIステージを入力してください。".into());
-        }
-
         let default_dpi_index = combo_get_sel(st.default_dpi_combo).unwrap_or(0) as u8;
-        if usize::from(default_dpi_index) >= dpi_levels.len() {
-            return Err("デフォルトDPIは入力済みのDPIステージ範囲内を選択してください。".into());
-        }
+        validate_profile_dpis(&dpi_levels, default_dpi_index, &st.supported_dpis)
+            .map_err(|e| e.to_string())?;
 
         let mut buttons = Vec::with_capacity(8);
         for (bi, combo) in st.btn_combos.iter().enumerate() {
@@ -339,19 +331,16 @@ fn handle_save(hwnd: HWND) {
             buttons.push(raw);
         }
 
-        Ok((
-            prof.slot,
+        Ok(ProfileEdit {
+            slot: prof.slot,
             enabled,
-            ProfileEdit {
-                slot: prof.slot,
-                name,
-                dpi_levels,
-                default_dpi_index,
-                report_rate_hz,
-                buttons: Some(buttons),
-                leds: None,
-            },
-        ))
+            name,
+            dpi_levels,
+            default_dpi_index,
+            report_rate_hz,
+            buttons: Some(buttons),
+            leds: None,
+        })
     })();
 
     let parsed = match validation {
@@ -363,7 +352,6 @@ fn handle_save(hwnd: HWND) {
     };
 
     if parsed
-        .2
         .buttons
         .as_ref()
         .is_some_and(|b| b[0] != [0x80, 0x01, 0x00, 0x01])
@@ -384,7 +372,7 @@ fn handle_save(hwnd: HWND) {
         .ok()
         .and_then(|mut g| g.take().map(|st| st.on_save));
     if let Some(cb) = on_save {
-        cb(parsed.0, parsed.1, parsed.2);
+        cb(parsed);
     }
     unsafe { DestroyWindow(hwnd) };
 }
@@ -447,8 +435,7 @@ pub fn is_dialog_message(msg: &mut MSG) -> bool {
 
 pub fn open_editor(
     onboard: &OnboardSnapshot,
-    dpi_min: u16,
-    dpi_max: u16,
+    supported_dpis: Vec<u16>,
     initial_slot: Option<u8>,
     on_save: SaveCallback,
 ) {
@@ -469,6 +456,8 @@ pub fn open_editor(
         .cloned()
         .collect();
     if user_profiles.is_empty() {
+        let issue = onboard.directory_status.issue().unwrap_or_else(|| "編集できるスロットがありません".into());
+        msgbox(null_mut(), "プロファイル設定", &issue, MB_OK | MB_ICONERROR);
         return;
     }
 
@@ -539,18 +528,11 @@ pub fn open_editor(
         ID_SLOT_COMBO,
     );
     for p in &user_profiles {
-        let state = if p.sector == onboard.active_sector {
-            "使用中"
-        } else if p.enabled {
-            "有効"
-        } else {
-            "無効"
-        };
-        let nm = p
-            .name
-            .as_deref()
-            .map(|n| format!(" - {n}"))
-            .unwrap_or_default();
+        let state = p.read_status.issue().unwrap_or_else(|| {
+            if p.sector == onboard.active_sector { "使用中" }
+            else if p.enabled { "有効" } else { "無効" }.into()
+        });
+        let nm = p.name.as_deref().map(|n| format!(" - {n}")).unwrap_or_default();
         combo_add(slot_combo, &format!("スロット {} ({state}){nm}", p.slot));
     }
     let enable_check = create_ctrl(
@@ -816,7 +798,7 @@ pub fn open_editor(
         ID_CUSTOM_APPLY_BTN,
     );
 
-    create_ctrl(
+    let save_button = create_ctrl(
         hwnd,
         "BUTTON",
         "保存して書き込む",
@@ -855,9 +837,9 @@ pub fn open_editor(
         hwnd,
         user_profiles,
         active_sector: onboard.active_sector,
-        dpi_min,
-        dpi_max,
+        supported_dpis,
         slot_combo,
+        save_button,
         enable_check,
         name_edit,
         rate_combo,
@@ -912,25 +894,25 @@ mod tests {
             },
             mode: 1,
             active_sector: 1,
-            active_dpi_index: Some(1),
-            directory_crc_valid: true,
+            active_dpi_index: Ok(Some(1)),
+            directory_status: ProfileReadStatus::Ready,
             profiles: vec![OnboardProfile {
                 slot: 1,
                 sector: 1,
                 rom: false,
                 enabled: true,
-                crc_valid: Some(true),
+                read_status: ProfileReadStatus::Ready,
                 name: Some("Test".into()),
                 report_rate_hz: Some(1000),
                 default_dpi_index: 1,
                 shift_dpi_index: 0,
-                dpi_levels: vec![400, 800, 1600],
+                dpi_levels: [Some(400), Some(800), Some(1600), None, None],
                 buttons: vec![[0x80, 0x01, 0x00, 0x01]; 8],
                 leds: vec![LedEffect::Off, LedEffect::Off],
             }],
         };
 
-        open_editor(&ob, 100, 25600, Some(1), Box::new(|_, _, _| {}));
+        open_editor(&ob, vec![400, 800, 1600], Some(1), Box::new(|_| {}));
 
         let hwnd = EDITOR
             .lock()

@@ -25,11 +25,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW,
+    KillTimer, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenuEx, TranslateMessage,
     UnregisterDeviceNotification, CW_USEDEFAULT, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
     DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W,
-    HDEVNOTIFY, HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    HDEVNOTIFY, HICON, HMENU, ICONINFO, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE,
     WM_DESTROY, WM_DEVICECHANGE, WM_NULL, WM_POWERBROADCAST, WM_TIMER, WNDCLASSEXW,
@@ -44,7 +44,7 @@ use crate::dpi_restore::{
 use crate::editor_ui;
 use crate::hidpp::{EventSink, HidppEvent, REPORT_LONG, REPORT_SHORT};
 use crate::mouse::{feature, ConnectionStatus, MouseManager, MouseSnapshot};
-use crate::onboard::{LedEffect, ProfileEdit};
+use crate::onboard::{DefaultDpiChange, LedEffect, OnboardProfile, ProfileEdit, ProfileReadStatus};
 use crate::win_hid::str_to_utf16_z;
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -154,16 +154,12 @@ enum WorkerCmd {
     Rescan(ScanReason, Instant),
     Cli(cli::Setting, u32),
     SetDpi(u16),
-    SaveDpiOnboard,
+    SaveDpiOnboard { scope: DpiScope, dpi: u16, change: DefaultDpiChange },
     SetReportRate(u32),
     SetProfile(u16),
     SetOnboardMode(bool),
     SetSlotEnabled(u8, bool),
-    SaveProfile {
-        slot: u8,
-        enable: bool,
-        edit: ProfileEdit,
-    },
+    SaveProfile(ProfileEdit),
     SetRgb(LedEffect),
     Shutdown,
 }
@@ -385,7 +381,7 @@ fn build_dpi_choices(snap: &MouseSnapshot) -> Vec<u16> {
     let mut choices: Vec<u16> = vec![400, 800, 1000, 1200, 1600, 2400, 3200, 6400];
     if let Some(ob) = &snap.onboard {
         if let Some(p) = ob.profiles.iter().find(|p| p.sector == ob.active_sector) {
-            choices.extend(p.dpi_levels.iter().copied());
+            choices.extend(p.dpi_levels.iter().flatten().copied());
         }
     }
     choices.push(dpi.current);
@@ -397,10 +393,50 @@ fn build_dpi_choices(snap: &MouseSnapshot) -> Vec<u16> {
     choices
 }
 
+fn active_user_profile(snap: &MouseSnapshot) -> Option<&OnboardProfile> {
+    let ob = snap.onboard.as_ref()?;
+    if ob.is_host_mode() {
+        return None;
+    }
+    ob.profiles.iter().find(|p| p.sector == ob.active_sector && !p.rom && p.read_status == ProfileReadStatus::Ready)
+}
+
 fn onboard_default_dpi(snap: &MouseSnapshot) -> Option<u16> {
-    let ob = snap.onboard.as_ref().filter(|ob| !ob.is_host_mode())?;
-    let profile = ob.profiles.iter().find(|p| p.sector == ob.active_sector)?;
-    profile.dpi_levels.get(usize::from(profile.default_dpi_index)).copied().filter(|&dpi| dpi > 0)
+    let ob = snap.onboard.as_ref()?;
+    let profile = ob.profiles.iter().find(|p| p.sector == ob.active_sector && p.read_status == ProfileReadStatus::Ready)?;
+    profile.default_dpi()
+}
+
+fn format_dpi_stages(stages: &[Option<u16>; 5]) -> String {
+    stages.iter().map(|dpi| dpi.map_or_else(|| "空欄".into(), |dpi| dpi.to_string()))
+        .collect::<Vec<_>>().join(" / ")
+}
+
+fn confirm_default_dpi_change(hwnd: HWND, dpi: u16, change: &DefaultDpiChange) -> bool {
+    let previous = usize::from(change.previous_default);
+    let next = usize::from(change.default);
+    let overwrite = if change.before != change.after {
+        format!(
+            "ステージ {} の {} を {dpi} DPI に置き換えます。\n",
+            next + 1,
+            change.before[next].map_or_else(|| "空欄".into(), |dpi| format!("{dpi} DPI"))
+        )
+    } else {
+        String::new()
+    };
+    let body = str_to_utf16_z(&format!(
+        "{overwrite}変更前（初期ステージ {}）\n{}\n変更後（初期ステージ {}）\n{}\n\n保存しますか？",
+        previous + 1,
+        format_dpi_stages(&change.before),
+        next + 1,
+        format_dpi_stages(&change.after)
+    ));
+    let title = str_to_utf16_z("オンボード初期DPIの保存");
+    unsafe {
+        MessageBoxW(
+            hwnd, body.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
+    }
 }
 
 #[derive(Default)]
@@ -485,6 +521,9 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
     }
 
     append_text(menu, MF_STRING | MF_GRAYED, 0, restore);
+    if let Some(warning) = &snap.receiver_notification_warning {
+        append_text(menu, MF_STRING | MF_GRAYED, 0, warning);
+    }
     append_sep(menu);
 
     // DPI submenu
@@ -500,9 +539,9 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
                 };
                 append_text(sub, MF_STRING | checked, ID_DPI_BASE + i, &format!("{val} DPI"));
             }
-            if snap.onboard.as_ref().is_some_and(|ob| {
-                !ob.is_host_mode() && ob.profiles.iter().any(|p| !p.rom && p.sector == ob.active_sector)
-            }) && onboard_default_dpi(snap) != Some(dpi.current) {
+            if active_user_profile(snap).is_some() && DpiScope::from_snapshot(snap).is_some()
+                && dpi.supported.contains(&dpi.current) && onboard_default_dpi(snap) != Some(dpi.current)
+            {
                 append_sep(sub);
                 append_text(
                     sub,
@@ -550,6 +589,12 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
                 append_text(sub, MF_STRING, ID_MODE_ONBOARD, "オンボードモードへ切替");
                 append_sep(sub);
             }
+            if let Some(issue) = ob.directory_status.issue() {
+                append_text(sub, MF_STRING | MF_GRAYED, 0, &format!("スロット一覧 ({issue})"));
+            }
+            if let Err(error) = &ob.active_dpi_index {
+                append_text(sub, MF_STRING | MF_GRAYED, 0, &format!("使用中のDPIステージを取得できません: {error}"));
+            }
             for p in &ob.profiles {
                 let kind = if p.rom {
                     "ROM".to_string()
@@ -561,15 +606,15 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
                     .as_deref()
                     .map(|n| format!(" ({n})"))
                     .unwrap_or_default();
-                let dpis = if p.dpi_levels.is_empty() {
-                    String::new()
+                let issue = p.read_status.issue();
+                let dpis = if issue.is_none() {
+                    format!(" [{}]", format_dpi_stages(&p.dpi_levels))
                 } else {
-                    let s: Vec<String> = p.dpi_levels.iter().map(ToString::to_string).collect();
-                    format!(" [{}]", s.join("/"))
+                    String::new()
                 };
                 let active = !ob.is_host_mode() && ob.active_sector == p.sector;
                 let checked = if active { MF_CHECKED } else { MF_UNCHECKED };
-                let clickable = !p.rom && p.enabled && p.crc_valid == Some(true);
+                let clickable = !p.rom && p.enabled && issue.is_none();
                 if clickable {
                     let idx = sel.sectors.len();
                     sel.sectors.push(p.sector);
@@ -580,18 +625,12 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
                         &format!("{kind}{name}{dpis}"),
                     );
                 } else {
-                    let suffix = if p.rom {
-                        " (工場出荷ROM)"
-                    } else if !p.enabled {
-                        " (無効)"
-                    } else {
-                        " (CRC不正)"
-                    };
+                    let suffix = issue.as_deref().unwrap_or(if p.rom { "工場出荷ROM" } else { "無効" });
                     append_text(
                         sub,
                         MF_STRING | MF_GRAYED | checked,
                         0,
-                        &format!("{kind}{name}{dpis}{suffix}"),
+                        &format!("{kind}{name}{dpis} ({suffix})"),
                     );
                 }
             }
@@ -625,7 +664,9 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
                     .as_deref()
                     .map(|n| format!(" ({n})"))
                     .unwrap_or_default();
-                if is_active {
+                if let Some(issue) = p.read_status.issue() {
+                    append_text(sub, MF_STRING | MF_GRAYED, 0, &format!("スロット {} ({issue})", p.slot));
+                } else if is_active {
                     append_text(
                         sub,
                         MF_STRING | MF_CHECKED | MF_GRAYED,
@@ -652,25 +693,15 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
     }
 
     // Simple RGB submenu (P2)
-    if has_onboard {
-        if let Some(ob) = &snap.onboard {
-            let cur_led = ob
-                .profiles
-                .iter()
-                .find(|p| p.sector == ob.active_sector)
-                .and_then(|p| p.leds.first().copied());
-            let sub = unsafe { CreatePopupMenu() };
-            for (i, (label, eff)) in RGB_PRESETS.iter().enumerate() {
-                let checked = if cur_led == Some(*eff) {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-                append_text(sub, MF_STRING | checked, ID_RGB_BASE + i, label);
-            }
-            let title = str_to_utf16_z("簡易RGB設定");
-            unsafe { AppendMenuW(menu, MF_POPUP, sub as usize, title.as_ptr()) };
+    if let Some(profile) = active_user_profile(snap) {
+        let cur_led = profile.leds.first().copied();
+        let sub = unsafe { CreatePopupMenu() };
+        for (i, (label, eff)) in RGB_PRESETS.iter().enumerate() {
+            let checked = if cur_led == Some(*eff) { MF_CHECKED } else { MF_UNCHECKED };
+            append_text(sub, MF_STRING | checked, ID_RGB_BASE + i, label);
         }
+        let title = str_to_utf16_z("簡易RGB設定");
+        unsafe { AppendMenuW(menu, MF_POPUP, sub as usize, title.as_ptr()) };
     } else {
         append_text(menu, MF_STRING | MF_GRAYED, 0, "簡易RGB設定");
     }
@@ -704,6 +735,14 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
         cmd
     };
     (sel, cmd.max(0) as usize)
+}
+
+fn operation_error(operation: &str, error: &crate::hidpp::Error) -> String {
+    if matches!(error, crate::hidpp::Error::Partial { .. }) {
+        error.to_string()
+    } else {
+        format!("{operation}に失敗しました: {error}")
+    }
 }
 
 fn post_feedback(
@@ -952,7 +991,7 @@ fn spawn_worker(
                     mgr.clear_transports();
                     break;
                 }
-                if matches!(cmd, WorkerCmd::SetDpi(_) | WorkerCmd::SaveDpiOnboard | WorkerCmd::SetProfile(_)
+                if matches!(cmd, WorkerCmd::SetDpi(_) | WorkerCmd::SaveDpiOnboard { .. } | WorkerCmd::SetProfile(_)
                     | WorkerCmd::SetOnboardMode(_)
                     | WorkerCmd::Cli(cli::Setting::Dpi { .. }, _))
                 {
@@ -961,6 +1000,9 @@ fn spawn_worker(
                 }
                 match cmd {
                     WorkerCmd::Rescan(mut reason, mut occurred) => {
+                        if matches!(reason, ScanReason::Resume | ScanReason::Usb) {
+                            mgr.recheck_receiver_notifications();
+                        }
                         let before = snapshot.lock().map(|s| s.clone()).unwrap_or_default();
                         if reason == ScanReason::Resume
                             && last_user_dpi_change.is_none_or(|change| occurred > change)
@@ -1040,39 +1082,33 @@ fn spawn_worker(
                             Ok(snap) => publish_snapshot(hwnd_raw, &snapshot, snap),
                             Err(error) => {
                                 publish_snapshot(hwnd_raw, &snapshot, mgr.scan_and_read());
-                                post_feedback(hwnd_raw, &pending_feedback, false, format!("CLI 設定変更に失敗しました: {error}"));
+                                post_feedback(hwnd_raw, &pending_feedback, false, operation_error("CLI 設定変更", &error));
                             }
                         }
                         cli::reply(reply, ok);
                     }
-                    WorkerCmd::SaveDpiOnboard => {
-                        let res = mgr.save_current_dpi_to_onboard();
+                    WorkerCmd::SaveDpiOnboard { scope, dpi, change } => {
+                        let res = mgr.save_current_dpi_to_onboard(&scope, dpi, &change);
                         match res {
                             Ok(snap) => {
                                 last_user_dpi_change = Some(Instant::now());
-                                let dpi = snap.dpi.as_ref().map(|d| d.current).unwrap_or_default();
-                                let saved = DpiScope::from_snapshot(&snap)
-                                    .zip(onboard_default_dpi(&snap))
-                                    .map(|(scope, dpi)| scope.save(dpi));
+                                let saved = scope.save(dpi);
                                 publish_snapshot(hwnd_raw, &snapshot, snap);
                                 let (ok, message) = match saved {
-                                    Some(Err(error)) => (
+                                    Err(error) => (
                                         false,
                                         format!("オンボード初期値は {dpi} DPI に変更されましたが、復元 DPI の保存に失敗しました: {error}"),
                                     ),
-                                    _ => (true, format!("現在のDPI ({dpi}) をオンボード初期値に保存しました。")),
+                                    Ok(()) => (true, format!("現在のDPI ({dpi}) をオンボード初期値に保存しました。")),
                                 };
                                 post_feedback(hwnd_raw, &pending_feedback, ok, message);
                             }
                             Err(e) => {
-                                let snap = mgr.scan_and_read();
-                                publish_snapshot(hwnd_raw, &snapshot, snap);
-                                post_feedback(
-                                    hwnd_raw,
-                                    &pending_feedback,
-                                    false,
-                                    format!("オンボード初期DPIの保存に失敗しました: {e}"),
-                                );
+                                if matches!(e, crate::hidpp::Error::Partial { .. }) {
+                                    last_user_dpi_change = Some(Instant::now());
+                                }
+                                publish_snapshot(hwnd_raw, &snapshot, mgr.scan_and_read());
+                                post_feedback(hwnd_raw, &pending_feedback, false, operation_error("オンボード初期DPIの保存", &e));
                             }
                         }
                     }
@@ -1120,7 +1156,7 @@ fn spawn_worker(
                                     hwnd_raw,
                                     &pending_feedback,
                                     false,
-                                    format!("ポーリングレート変更に失敗しました: {e}"),
+                                    operation_error("ポーリングレート変更", &e),
                                 );
                             }
                         }
@@ -1201,54 +1237,48 @@ fn spawn_worker(
                                     hwnd_raw,
                                     &pending_feedback,
                                     false,
-                                    format!("スロット状態変更に失敗しました: {e}"),
+                                    operation_error("スロット状態変更", &e),
                                 );
                             }
                         }
                     }
-                    WorkerCmd::SaveProfile { slot, enable, edit } => {
-                        let res = mgr.save_profile_edit(edit).and_then(|(snap, outcome, preserve)| {
-                            if outcome.reloaded {
-                                last_user_dpi_change = Some(Instant::now());
-                                recovery = None;
-                                set_restore_status(&restore_status, RestoreStatus::Idle);
-                            }
-                            let preference = snap.unit_id.as_deref()
-                                .and_then(|id| DpiScope::new(id, 1, outcome.sector))
-                                .zip(outcome.changed_default_dpi)
-                                .map(|(scope, dpi)| scope.save(dpi))
-                                .transpose();
-                            if let Some((scope, dpi)) = DpiScope::from_snapshot(&snap).zip(preserve) {
-                                let mut state = Recovery::new(Instant::now(), Some(scope), Some(dpi));
-                                state.previous_match = snap.dpi.as_ref().is_some_and(|d| d.current == dpi);
-                                recovery = Some(state);
-                                set_restore_status(&restore_status, RestoreStatus::Checking);
-                            }
-                            let updated = mgr.set_slot_enabled(slot, enable)?;
-                            preference.map_err(|error| crate::hidpp::Error::Other(format!(
-                                "スロット設定は保存されましたが、復元 DPI の保存に失敗しました: {error}"
-                            )))?;
-                            Ok(updated)
-                        });
-                        match res {
-                            Ok(snap) => {
+                    WorkerCmd::SaveProfile(edit) => {
+                        let slot = edit.slot;
+                        match mgr.save_profile_edit(edit) {
+                            Ok((snap, outcome, preserve)) => {
+                                if outcome.reload_attempted {
+                                    last_user_dpi_change = Some(Instant::now());
+                                    recovery = None;
+                                    set_restore_status(&restore_status, RestoreStatus::Idle);
+                                }
+                                let preference = snap.unit_id.as_deref()
+                                    .and_then(|id| DpiScope::new(id, 1, outcome.sector))
+                                    .zip(outcome.changed_default_dpi)
+                                    .map(|(scope, dpi)| scope.save(dpi))
+                                    .transpose();
+                                if let Some((scope, dpi)) = DpiScope::from_snapshot(&snap).zip(preserve) {
+                                    let mut state = Recovery::new(Instant::now(), Some(scope), Some(dpi));
+                                    state.previous_match = snap.dpi.as_ref().is_some_and(|d| d.current == dpi);
+                                    recovery = Some(state);
+                                    set_restore_status(&restore_status, RestoreStatus::Checking);
+                                }
                                 publish_snapshot(hwnd_raw, &snapshot, snap);
-                                post_feedback(
-                                    hwnd_raw,
-                                    &pending_feedback,
-                                    true,
-                                    format!("スロット {slot} の設定を保存・検証しました。"),
-                                );
+                                let mut errors = Vec::new();
+                                if let Some(error) = outcome.incomplete {
+                                    errors.push(error.to_string());
+                                }
+                                if let Err(error) = preference {
+                                    errors.push(format!("保存した初期DPIを復元設定へ記録できませんでした: {error}"));
+                                }
+                                if errors.is_empty() {
+                                    post_feedback(hwnd_raw, &pending_feedback, true, format!("スロット {slot} の設定を保存・検証しました。"));
+                                } else {
+                                    post_feedback(hwnd_raw, &pending_feedback, false, errors.join("。"));
+                                }
                             }
                             Err(e) => {
-                                let snap = mgr.scan_and_read();
-                                publish_snapshot(hwnd_raw, &snapshot, snap);
-                                post_feedback(
-                                    hwnd_raw,
-                                    &pending_feedback,
-                                    false,
-                                    format!("プロファイル保存に失敗しました: {e}"),
-                                );
+                                publish_snapshot(hwnd_raw, &snapshot, mgr.scan_and_read());
+                                post_feedback(hwnd_raw, &pending_feedback, false, operation_error("プロファイル保存", &e));
                             }
                         }
                     }
@@ -1272,7 +1302,7 @@ fn spawn_worker(
                                     hwnd_raw,
                                     &pending_feedback,
                                     false,
-                                    format!("RGB設定の変更に失敗しました: {e}"),
+                                    operation_error("RGB設定の変更", &e),
                                 );
                             }
                         }
@@ -1295,9 +1325,19 @@ fn handle_command(hwnd: HWND, cmd_id: usize) {
             });
         }
         ID_SAVE_DPI_ONBOARD => {
-            with_ctx(|ctx| {
-                let _ = ctx.cmd_tx.send(WorkerCmd::SaveDpiOnboard);
-            });
+            let request = with_ctx(|ctx| {
+                let snap = ctx.snapshot.lock().ok()?;
+                let profile = active_user_profile(&snap)?;
+                let dpi = snap.dpi.as_ref()?.current;
+                let scope = DpiScope::from_snapshot(&snap)?;
+                let change = DefaultDpiChange::new(profile.dpi_levels, profile.default_dpi_index, dpi).ok()?;
+                Some((ctx.cmd_tx.clone(), scope, dpi, change))
+            }).flatten();
+            if let Some((tx, scope, dpi, change)) = request {
+                if confirm_default_dpi_change(hwnd, dpi, &change) {
+                    let _ = tx.send(WorkerCmd::SaveDpiOnboard { scope, dpi, change });
+                }
+            }
         }
         ID_MODE_ONBOARD => {
             with_ctx(|ctx| {
@@ -1308,24 +1348,13 @@ fn handle_command(hwnd: HWND, cmd_id: usize) {
             let params = with_ctx(|ctx| {
                 let snap = ctx.snapshot.lock().map(|s| s.clone()).unwrap_or_default();
                 let ob = snap.onboard?;
-                let (dpi_min, dpi_max) = snap
-                    .dpi
-                    .as_ref()
-                    .map(|d| (d.min, d.max))
-                    .unwrap_or((100, 25600));
-                Some((ob, dpi_min, dpi_max, ctx.cmd_tx.clone()))
-            })
-            .flatten();
-            if let Some((ob, dpi_min, dpi_max, tx)) = params {
-                editor_ui::open_editor(
-                    &ob,
-                    dpi_min,
-                    dpi_max,
-                    None,
-                    Box::new(move |slot, enable, edit| {
-                        let _ = tx.send(WorkerCmd::SaveProfile { slot, enable, edit });
-                    }),
-                );
+                let supported = snap.dpi.map(|d| d.supported).unwrap_or_default();
+                Some((ob, supported, ctx.cmd_tx.clone()))
+            }).flatten();
+            if let Some((ob, supported, tx)) = params {
+                editor_ui::open_editor(&ob, supported, None, Box::new(move |edit| {
+                    let _ = tx.send(WorkerCmd::SaveProfile(edit));
+                }));
             }
         }
         ID_AUTOSTART => {

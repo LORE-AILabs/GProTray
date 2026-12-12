@@ -4,15 +4,13 @@
 //! or other tools are ignored without interference, and unsolicited notifications
 //! (`SW_ID = 0` or HID++ 1.0 sub-ID < `0x80`) are forwarded to the event loop.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-
-use windows_sys::Win32::Foundation::CloseHandle;
-use windows_sys::Win32::System::Threading::CreateEventW;
 
 use crate::win_hid::{HidHandle, HidInterfaceInfo, WinEvent};
 
@@ -30,6 +28,7 @@ pub const PAYLOAD_LEN: usize = LONG_LEN - 4;
 
 /// Distinct from WirelessBattery (0x0D), G-Hubick (0x0B), omm-rust (0x0A), LogiPro (0x01).
 pub const SW_ID: u8 = 0x0E;
+static PING_TOKEN: AtomicU8 = AtomicU8::new(0xA5);
 
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -41,6 +40,7 @@ pub enum Error {
     Hidpp10(u8),
     Unsupported(u16),
     Other(String),
+    Partial { completed: String, error: Box<Error> },
 }
 
 impl fmt::Display for Error {
@@ -53,7 +53,14 @@ impl fmt::Display for Error {
             Error::Hidpp10(code) => write!(f, "HID++ 1.0エラー ({code:#04x})"),
             Error::Unsupported(feat) => write!(f, "未対応の機能 (Feature {feat:#06x})"),
             Error::Other(msg) => write!(f, "{msg}"),
+            Error::Partial { completed, error } => write!(f, "{completed}。{error}"),
         }
+    }
+}
+
+impl Error {
+    pub fn after(self, completed: impl Into<String>) -> Self {
+        Self::Partial { completed: completed.into(), error: Box::new(self) }
     }
 }
 
@@ -91,10 +98,61 @@ pub enum HidppEvent {
 
 pub type EventSink = Arc<dyn Fn(HidppEvent) + Send + Sync>;
 
+#[derive(Clone, Copy)]
+enum ReplyPayload {
+    Hidpp20,
+    Long,
+    Register,
+}
+
+#[derive(Clone, Copy)]
+struct ExpectedReply {
+    key: [u8; 3],
+    payload: ReplyPayload,
+    // Some read-only requests can distinguish late successes using an echoed byte.
+    echo: Option<(usize, u8)>,
+}
+
 #[derive(Default)]
 struct ReplySlot {
-    key: Option<[u8; 3]>,
+    expected: Option<ExpectedReply>,
     reply: Option<Result<Vec<u8>>>,
+    timed_out: HashSet<[u8; 3]>,
+    timed_out_registers: HashSet<([u8; 3], u8)>,
+    probe_timeouts: u8,
+    reopen_after: Option<Instant>,
+}
+
+impl ReplySlot {
+    fn start(&mut self, expected: ExpectedReply) -> Result<()> {
+        if self.timed_out.contains(&expected.key)
+            || expected.echo.is_some_and(|(_, value)| self.timed_out_registers.contains(&(expected.key, value)))
+        {
+            return Err(Error::Timeout);
+        }
+        self.expected = Some(expected);
+        self.reply = None;
+        Ok(())
+    }
+
+    fn expire(&mut self, expected: ExpectedReply, timeout: Duration) {
+        self.expected = None;
+        self.defer_reopen(timeout);
+        if expected.echo.is_none() {
+            self.timed_out.insert(expected.key);
+        } else {
+            if let (ReplyPayload::Long, Some((_, value))) = (expected.payload, expected.echo) {
+                self.timed_out_registers.insert((expected.key, value));
+            }
+            self.probe_timeouts = self.probe_timeouts.saturating_add(1);
+        }
+    }
+
+    fn defer_reopen(&mut self, timeout: Duration) {
+        // Let pending reports drain on the old reader before opening a new HID queue.
+        let until = Instant::now() + timeout.min(Duration::from_millis(350));
+        self.reopen_after = Some(self.reopen_after.map_or(until, |old| old.max(until)));
+    }
 }
 
 struct SharedState {
@@ -108,16 +166,25 @@ impl SharedState {
         let Ok(mut slot) = self.slot.lock() else {
             return false;
         };
-        let Some([dev, b2, b3]) = slot.key else {
+        let Some(ExpectedReply { key: [dev, b2, b3], payload, echo }) = slot.expected else {
             return false;
         };
         if r.len() < 6 || (r[0] != REPORT_SHORT && r[0] != REPORT_LONG) || r[1] != dev {
             return false;
         }
         let outcome = if r[2] == b2 && r[3] == b3 {
-            let mut payload = r[4..].to_vec();
-            payload.resize(PAYLOAD_LEN, 0);
-            Ok(payload)
+            let report_len = if r[0] == REPORT_LONG { LONG_LEN } else { SHORT_LEN };
+            let data = &r[4..r.len().min(report_len)];
+            if echo.is_some_and(|(offset, value)| data.get(offset) != Some(&value))
+                || matches!(payload, ReplyPayload::Long) && data.len() != PAYLOAD_LEN
+            {
+                return false;
+            }
+            let mut data = data.to_vec();
+            if matches!(payload, ReplyPayload::Hidpp20) {
+                data.resize(PAYLOAD_LEN, 0);
+            }
+            Ok(data)
         } else if r[2] == 0xFF && r[3] == b2 && r[4] == b3 {
             Err(Error::Hidpp20(r[5], hidpp20_error_name(r[5])))
         } else if r[2] == 0x8F && r[3] == b2 && r[4] == b3 {
@@ -125,7 +192,8 @@ impl SharedState {
         } else {
             return false;
         };
-        slot.key = None;
+        slot.expected = None;
+        slot.probe_timeouts = 0;
         slot.reply = Some(outcome);
         self.cv.notify_all();
         true
@@ -134,7 +202,7 @@ impl SharedState {
     fn mark_dead(&self) {
         self.alive.store(false, Ordering::SeqCst);
         if let Ok(mut slot) = self.slot.lock() {
-            if slot.key.take().is_some() {
+            if slot.expected.take().is_some() {
                 slot.reply = Some(Err(Error::Disconnected));
             }
         }
@@ -162,16 +230,12 @@ fn spawn_reader(
     stop_event: Arc<WinEvent>,
     events: EventSink,
 ) -> io::Result<JoinHandle<()>> {
+    let io_event = WinEvent::new_manual_reset()?;
     std::thread::Builder::new()
         .name("gpro-hid-rx".into())
         .spawn(move || {
-            let io_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-            if io_event.is_null() {
-                shared.mark_dead();
-                return;
-            }
             while shared.alive.load(Ordering::SeqCst) {
-                match reader.read_report_cancellable(in_len, io_event, stop_event.raw()) {
+                match reader.read_report_cancellable(in_len, io_event.raw(), stop_event.raw()) {
                     Ok(Some(report)) => {
                         if !shared.deliver(&report) && is_unsolicited_notification(&report) {
                             events(HidppEvent::Notification {
@@ -192,12 +256,25 @@ fn spawn_reader(
                     }
                 }
             }
-            unsafe { CloseHandle(io_event) };
         })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CollectionLayout {
+    long: (String, u16, u16),
+    short: Option<(String, u16, u16)>,
+}
+
+impl CollectionLayout {
+    pub fn new(long: &HidInterfaceInfo, short: Option<&HidInterfaceInfo>) -> Self {
+        let describe = |info: &HidInterfaceInfo| (info.path.clone(), info.in_len, info.out_len);
+        Self { long: describe(long), short: short.map(describe) }
+    }
 }
 
 pub struct Transport {
     long_tx: HidHandle,
+    collections: CollectionLayout,
     long_out_len: usize,
     short_tx: Option<HidHandle>,
     short_out_len: usize,
@@ -259,6 +336,7 @@ impl Transport {
 
         Ok(Self {
             long_tx,
+            collections: CollectionLayout::new(long_info, short_info.filter(|_| short_tx.is_some())),
             long_out_len: (long_info.out_len as usize).max(LONG_LEN),
             short_tx,
             short_out_len,
@@ -273,11 +351,28 @@ impl Transport {
         self.shared.alive.load(Ordering::SeqCst)
     }
 
+    pub fn matches_collections(&self, layout: &CollectionLayout) -> bool {
+        &self.collections == layout
+    }
+
+    pub fn needs_reopen(&self) -> bool {
+        !self.is_alive() || self.shared.slot.lock().is_ok_and(|slot| {
+            !slot.timed_out.is_empty() || slot.probe_timeouts >= 2
+        })
+    }
+
+    pub fn wait_for_retired_replies(&self) {
+        let reopen_after = self.shared.slot.lock().ok().and_then(|slot| slot.reopen_after);
+        if let Some(until) = reopen_after {
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
+    }
+
     fn exchange(
         &self,
         writer: &HidHandle,
         out_len: usize,
-        key: [u8; 3],
+        expected: ExpectedReply,
         packet: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>> {
@@ -294,13 +389,17 @@ impl Transport {
                 .slot
                 .lock()
                 .map_err(|_| Error::Other("HID受信ロックエラー".into()))?;
-            slot.key = Some(key);
-            slot.reply = None;
+            if !self.is_alive() {
+                return Err(Error::Disconnected);
+            }
+            slot.start(expected)?;
         }
         if let Err(e) = writer.write_report(packet, out_len, 500) {
             if let Ok(mut slot) = self.shared.slot.lock() {
-                slot.key = None;
+                slot.defer_reopen(timeout);
             }
+            self.shared.mark_dead();
+            self.stop_event.signal();
             return Err(e.into());
         }
 
@@ -316,7 +415,7 @@ impl Transport {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                slot.key = None;
+                slot.expire(expected, timeout);
                 return Err(Error::Timeout);
             }
             let (next, _) = self
@@ -328,43 +427,71 @@ impl Transport {
         }
     }
 
-    /// Sends a HID++ 2.0 long report request and returns the 16-byte payload.
-    /// Automatically retries once after 100 ms if the device replies with `0x08` (device busy).
+    /// Check the entire sector-write sequence before opening a device write session.
+    pub fn check_functions(&self, dev: u8, feature: u8, functions: &[u8]) -> Result<()> {
+        if !self.is_alive() {
+            return Err(Error::Disconnected);
+        }
+        let slot = self.shared.slot.lock()
+            .map_err(|_| Error::Other("HID受信ロックエラー".into()))?;
+        if functions.iter().any(|&function| {
+            slot.timed_out.contains(&[dev, feature, function_and_sw_id(function)])
+        }) {
+            return Err(Error::Timeout);
+        }
+        Ok(())
+    }
+
+    /// Sends a HID++ 2.0 request. Short replies are zero-padded for callers
+    /// that only need the leading bytes.
     pub fn request20(
-        &self,
-        device_index: u8,
-        feature_index: u8,
-        function: u8,
-        params: &[u8],
-        timeout: Duration,
+        &self, dev: u8, feature: u8, function: u8, params: &[u8], timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        self.request20_with_payload(dev, feature, function, params, timeout, ReplyPayload::Hidpp20)
+    }
+
+    pub fn request20_long(
+        &self, dev: u8, feature: u8, function: u8, params: &[u8], timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        self.request20_with_payload(dev, feature, function, params, timeout, ReplyPayload::Long)
+    }
+
+    fn request20_with_payload(
+        &self, device_index: u8, feature_index: u8, function: u8, params: &[u8], timeout: Duration,
+        payload: ReplyPayload,
     ) -> Result<Vec<u8>> {
         let mut pkt = [0u8; LONG_LEN];
-        let fn_sw = ((function & 0x0F) << 4) | SW_ID;
+        let fn_sw = function_and_sw_id(function);
         pkt[0] = REPORT_LONG;
         pkt[1] = device_index;
         pkt[2] = feature_index;
         pkt[3] = fn_sw;
         let n = params.len().min(PAYLOAD_LEN);
         pkt[4..4 + n].copy_from_slice(&params[..n]);
-        match self.exchange(
-            &self.long_tx,
-            self.long_out_len,
-            [device_index, feature_index, fn_sw],
-            &pkt,
-            timeout,
-        ) {
+        let expected = ExpectedReply { key: [device_index, feature_index, fn_sw], payload, echo: None };
+        let exchange = || self.exchange(&self.long_tx, self.long_out_len, expected, &pkt, timeout);
+        match exchange() {
+            // The device explicitly rejected the first request as busy.
             Err(Error::Hidpp20(0x08, _)) => {
                 std::thread::sleep(Duration::from_millis(100));
-                self.exchange(
-                    &self.long_tx,
-                    self.long_out_len,
-                    [device_index, feature_index, fn_sw],
-                    &pkt,
-                    timeout,
-                )
+                exchange()
             }
             other => other,
         }
+    }
+
+    pub fn ping(&self, device_index: u8, timeout: Duration) -> Result<Vec<u8>> {
+        let token = PING_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let fn_sw = function_and_sw_id(1);
+        let mut packet = [0; LONG_LEN];
+        packet[..7].copy_from_slice(&[REPORT_LONG, device_index, 0, fn_sw, 0, 0, token]);
+        self.exchange(
+            &self.long_tx,
+            self.long_out_len,
+            ExpectedReply { key: [device_index, 0, fn_sw], payload: ReplyPayload::Hidpp20, echo: Some((2, token)) },
+            &packet,
+            timeout,
+        )
     }
 
     /// Sends a HID++ 1.0 receiver register request (e.g. `0x81` get short, `0x83` get long).
@@ -392,11 +519,19 @@ impl Transport {
         self.exchange(
             short,
             self.short_out_len,
-            [DIRECT_INDEX, sub_id, address],
+            ExpectedReply {
+                key: [DIRECT_INDEX, sub_id, address],
+                payload: if sub_id == 0x83 { ReplyPayload::Long } else { ReplyPayload::Register },
+                echo: (sub_id == 0x83 && address == 0xB5).then_some((0, params[0])),
+            },
             &pkt,
             timeout,
         )
     }
+}
+
+fn function_and_sw_id(function: u8) -> u8 {
+    ((function & 0x0F) << 4) | SW_ID
 }
 
 impl Drop for Transport {
@@ -419,7 +554,7 @@ mod tests {
             cv: Condvar::new(),
             alive: AtomicBool::new(true),
         };
-        s.slot.lock().unwrap().key = Some(key);
+        s.slot.lock().unwrap().start(ExpectedReply { key, payload: ReplyPayload::Hidpp20, echo: None }).unwrap();
         s
     }
 
@@ -448,6 +583,79 @@ mod tests {
             s2.slot.lock().unwrap().reply.take(),
             Some(Err(Error::Hidpp20(0x07, _)))
         ));
+    }
+
+    #[test]
+    fn timed_out_reply_cannot_satisfy_the_next_request() {
+        let key = [1, 9, 0x5E];
+        let shared = waiting_shared(key);
+        let expected = ExpectedReply { key, payload: ReplyPayload::Hidpp20, echo: None };
+        {
+            let mut slot = shared.slot.lock().unwrap();
+            slot.expire(expected, Duration::ZERO);
+            assert!(matches!(slot.start(expected), Err(Error::Timeout)));
+            slot.start(ExpectedReply { key: [1, 9, 0x4E], payload: ReplyPayload::Hidpp20, echo: None }).unwrap();
+        }
+        assert!(!shared.deliver(&[0x11, 1, 9, 0x5E, 2, 0]));
+        assert!(shared.deliver(&[0x11, 1, 9, 0x4E, 0, 1]));
+    }
+
+    #[test]
+    fn ping_rejects_the_previous_token() {
+        let shared = waiting_shared([1, 0, 0x1E]);
+        shared.slot.lock().unwrap().start(ExpectedReply {
+            key: [1, 0, 0x1E],
+            payload: ReplyPayload::Hidpp20,
+            echo: Some((2, 0x42)),
+        }).unwrap();
+        assert!(!shared.deliver(&[0x11, 1, 0, 0x1E, 2, 0, 0x41]));
+        assert!(shared.deliver(&[0x11, 1, 0, 0x1E, 2, 0, 0x42]));
+    }
+
+    #[test]
+    fn pairing_rejects_late_subregister_replies_and_short_payloads() {
+        let key = [DIRECT_INDEX, 0x83, 0xB5];
+        let shared = waiting_shared(key);
+        let expected = ExpectedReply { key, payload: ReplyPayload::Long, echo: Some((0, 0x24)) };
+        {
+            let mut slot = shared.slot.lock().unwrap();
+            let earlier = ExpectedReply { echo: Some((0, 0x21)), ..expected };
+            slot.expire(earlier, Duration::ZERO);
+            assert!(slot.start(earlier).is_err());
+            slot.start(expected).unwrap();
+        }
+        let mut report = [0; LONG_LEN];
+        report[..5].copy_from_slice(&[REPORT_LONG, DIRECT_INDEX, 0x83, 0xB5, 0x21]);
+        assert!(!shared.deliver(&report));
+        report[4] = 0x24;
+        assert!(!shared.deliver(&report[..SHORT_LEN]));
+        assert!(shared.deliver(&report));
+    }
+
+    #[test]
+    fn same_long_path_with_a_restored_or_changed_short_path_has_a_new_layout() {
+        fn interface(path: &str, in_len: u16) -> HidInterfaceInfo {
+            HidInterfaceInfo {
+                path: path.into(),
+                path_utf16: Vec::new(),
+                vid: 0x046D,
+                pid: 0xC539,
+                version: 0,
+                usage_page: HIDPP_USAGE_PAGE,
+                usage: 0,
+                in_len,
+                out_len: in_len,
+                feat_len: 0,
+                product: String::new(),
+            }
+        }
+        let long = interface("long", 20);
+        let short = interface("short", 7);
+        let complete = CollectionLayout::new(&long, Some(&short));
+        assert_eq!(complete, CollectionLayout::new(&long, Some(&short)));
+        assert_ne!(complete, CollectionLayout::new(&long, None));
+        assert_ne!(complete, CollectionLayout::new(&long, Some(&interface("short2", 7))));
+        assert_ne!(complete, CollectionLayout::new(&interface("long", 21), Some(&short)));
     }
 
     #[test]

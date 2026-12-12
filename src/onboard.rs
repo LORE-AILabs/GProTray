@@ -5,7 +5,9 @@
 //! - `Moreno.LogiPro` (MIT License)
 //! - `libratbag` (Copyright (c) 2015-2017 Red Hat, Inc., David Herrmann, MIT License)
 
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::hidpp::{Error, Result, Transport};
@@ -22,6 +24,9 @@ const NAME_LEN: usize = 0x30;
 const LED_TABLE_OFFSET: usize = 0xD0; // 208
 const LED_RECORD_SIZE: usize = 11;
 const MAX_BUTTONS: usize = 16;
+static BACKUP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub type DpiStages = [Option<u16>; 5];
 
 pub mod func {
     pub const GET_INFO: u8 = 0;
@@ -414,14 +419,39 @@ pub struct OnboardProfile {
     pub sector: u16,
     pub rom: bool,
     pub enabled: bool,
-    pub crc_valid: Option<bool>,
+    pub read_status: ProfileReadStatus,
     pub name: Option<String>,
     pub report_rate_hz: Option<u32>,
     pub default_dpi_index: u8,
     pub shift_dpi_index: u8,
-    pub dpi_levels: Vec<u16>,
+    pub dpi_levels: DpiStages,
     pub buttons: Vec<[u8; 4]>,
     pub leds: Vec<LedEffect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileReadStatus {
+    Ready,
+    InvalidCrc,
+    Communication(String),
+    Unsupported,
+}
+
+impl ProfileReadStatus {
+    pub fn issue(&self) -> Option<String> {
+        match self {
+            Self::Ready => None,
+            Self::InvalidCrc => Some("CRC不正".into()),
+            Self::Communication(error) => Some(format!("読取失敗: {error}")),
+            Self::Unsupported => Some("未対応".into()),
+        }
+    }
+}
+
+impl OnboardProfile {
+    pub fn default_dpi(&self) -> Option<u16> {
+        self.dpi_levels.get(usize::from(self.default_dpi_index)).copied().flatten()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -431,8 +461,8 @@ pub struct OnboardSnapshot {
     pub mode: u8,
     /// Active sector (0x0001..), or 0 when in Host mode.
     pub active_sector: u16,
-    pub active_dpi_index: Option<u8>,
-    pub directory_crc_valid: bool,
+    pub active_dpi_index: std::result::Result<Option<u8>, String>,
+    pub directory_status: ProfileReadStatus,
     pub profiles: Vec<OnboardProfile>,
 }
 
@@ -443,48 +473,55 @@ impl OnboardSnapshot {
 }
 
 fn decode_name(raw: &[u8]) -> Option<String> {
-    if raw.iter().all(|&b| b == 0xFF) {
-        return None;
-    }
-    let looks_utf16 = raw
-        .chunks_exact(2)
-        .take_while(|c| c != &[0, 0])
-        .all(|c| c[1] == 0);
-    let text = if looks_utf16 {
-        let units: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .take_while(|&u| u != 0 && u != 0xFFFF)
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        let end = raw
-            .iter()
-            .position(|&b| b == 0 || b == 0xFF)
-            .unwrap_or(raw.len());
-        String::from_utf8_lossy(&raw[..end]).into_owned()
-    };
+    let units: Vec<_> = raw.chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0 && u != 0xFFFF)
+        .collect();
+    let text = String::from_utf16_lossy(&units);
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+fn normalized_name(name: Option<&str>) -> Option<&str> {
+    name.map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn encode_name(name: Option<&str>) -> [u8; NAME_LEN] {
     let mut out = [0xFFu8; NAME_LEN];
-    let Some(text) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(text) = normalized_name(name) else {
         return out;
     };
     out.fill(0);
     let mut pos = 0usize;
-    for unit in text.encode_utf16() {
-        if pos + 2 >= NAME_LEN {
+    for ch in text.chars() {
+        if ch == '\0' || pos + 2 * ch.len_utf16() >= NAME_LEN {
             break;
         }
-        let [lo, hi] = unit.to_le_bytes();
-        out[pos] = lo;
-        out[pos + 1] = hi;
-        pos += 2;
+        for unit in ch.encode_utf16(&mut [0; 2]) {
+            out[pos..pos + 2].copy_from_slice(&unit.to_le_bytes());
+            pos += 2;
+        }
     }
     out
+}
+
+fn read_dpi_stages(data: &[u8]) -> DpiStages {
+    std::array::from_fn(|i| {
+        let bytes = data.get(3 + i * 2..5 + i * 2)?;
+        let dpi = u16::from_le_bytes([bytes[0], bytes[1]]);
+        (dpi != 0 && dpi != 0xFFFF).then_some(dpi)
+    })
+}
+
+fn write_dpi_stages(data: &mut [u8], stages: DpiStages) {
+    for (i, dpi) in stages.into_iter().enumerate() {
+        let field = &mut data[3 + i * 2..5 + i * 2];
+        // Preserve either representation of an empty stage already on the device.
+        if dpi.is_none() && matches!(field, [0, 0] | [0xFF, 0xFF]) {
+            continue;
+        }
+        field.copy_from_slice(&dpi.unwrap_or(0).to_le_bytes());
+    }
 }
 
 pub fn parse_profile_sector(
@@ -495,17 +532,9 @@ pub fn parse_profile_sector(
     data: &[u8],
     button_count: usize,
 ) -> OnboardProfile {
-    let le16 = |off: usize| -> u16 { u16::from_le_bytes([data[off], data[off + 1]]) };
     let rate_ms = data.first().copied().unwrap_or(0);
     let report_rate_hz = (1..=8).contains(&rate_ms).then(|| 1000 / u32::from(rate_ms));
-    let dpi_levels = if data.len() >= 13 {
-        (0..5)
-            .map(|i| le16(3 + i * 2))
-            .filter(|&d| d != 0 && d != 0xFFFF)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let dpi_levels = read_dpi_stages(data);
     let count = button_count.min(MAX_BUTTONS);
     let buttons = if data.len() >= BUTTON_TABLE_OFFSET + count * 4 {
         (0..count)
@@ -537,7 +566,7 @@ pub fn parse_profile_sector(
         sector,
         rom,
         enabled,
-        crc_valid: (!rom).then(|| crc_ok(data)),
+        read_status: if rom || crc_ok(data) { ProfileReadStatus::Ready } else { ProfileReadStatus::InvalidCrc },
         name,
         report_rate_hz,
         default_dpi_index: data.get(1).copied().unwrap_or(0),
@@ -566,7 +595,7 @@ fn read_sector(
         };
         let [sh, sl] = sector.to_be_bytes();
         let [oh, ol] = (at as u16).to_be_bytes();
-        let r = t.request20(dev_idx, feat_idx, func::READ, &[sh, sl, oh, ol], TIMEOUT)?;
+        let r = t.request20_long(dev_idx, feat_idx, func::READ, &[sh, sl, oh, ol], TIMEOUT)?;
         let n = 16.min(size - at);
         out[at..at + n].copy_from_slice(&r[..n]);
         off = at + 16;
@@ -575,17 +604,23 @@ fn read_sector(
 }
 
 pub fn read_active_profile(t: &Transport, dev_idx: u8, feat_idx: u8) -> Result<(u8, u16)> {
-    let mode = t.request20(dev_idx, feat_idx, func::GET_MODE, &[], TIMEOUT)?[0];
+    read_active_profile_with_timeout(t, dev_idx, feat_idx, TIMEOUT)
+}
+
+pub fn read_active_profile_with_timeout(
+    t: &Transport, dev_idx: u8, feat_idx: u8, timeout: Duration,
+) -> Result<(u8, u16)> {
+    let mode = t.request20(dev_idx, feat_idx, func::GET_MODE, &[], timeout)?[0];
     if mode == 2 {
         return Ok((mode, 0));
     }
-    let active = t.request20(dev_idx, feat_idx, func::GET_ACTIVE_PROFILE, &[], TIMEOUT)?;
+    let active = t.request20(dev_idx, feat_idx, func::GET_ACTIVE_PROFILE, &[], timeout)?;
     Ok((mode, u16::from_be_bytes([active[0], active[1]])))
 }
 
-pub fn read_snapshot(t: &Transport, dev_idx: u8, feat_idx: u8) -> Result<OnboardSnapshot> {
+fn read_info(t: &Transport, dev_idx: u8, feat_idx: u8) -> Result<OnboardInfo> {
     let gi = t.request20(dev_idx, feat_idx, func::GET_INFO, &[], TIMEOUT)?;
-    let info = OnboardInfo {
+    Ok(OnboardInfo {
         memory_model: gi[0],
         profile_format: gi[1],
         macro_format: gi[2],
@@ -596,57 +631,92 @@ pub fn read_snapshot(t: &Transport, dev_idx: u8, feat_idx: u8) -> Result<Onboard
         sector_size: u16::from_be_bytes([gi[7], gi[8]]),
         mechanical_layout: gi[9],
         various_info: gi[10],
-    };
+    })
+}
 
-    let (mode, active_sector) = read_active_profile(t, dev_idx, feat_idx)?;
-    let active_dpi_index = t
-        .request20(dev_idx, feat_idx, func::GET_ACTIVE_DPI_INDEX, &[], TIMEOUT)
-        .ok()
-        .and_then(|r| r.first().copied());
+impl OnboardInfo {
+    fn supports_profiles(&self) -> bool {
+        // These formats share the DPI fields and the UTF-16LE name at 0xA0.
+        matches!(self.profile_format, 1..=5) && (0xD2..=4096).contains(&self.sector_size)
+    }
 
-    let mut profiles = Vec::new();
-    let mut directory_crc_valid = false;
-    let btn_count = usize::from(info.button_count);
-    if info.sector_size >= 16 && info.sector_size <= 4096 {
-        let dir_bytes = read_sector(t, dev_idx, feat_idx, DIRECTORY_SECTOR, info.sector_size)?;
-        directory_crc_valid = crc_ok(&dir_bytes);
-        if directory_crc_valid {
-            for (i, entry) in parse_directory(&dir_bytes)
-                .into_iter()
-                .take(usize::from(info.profile_count))
-                .enumerate()
-            {
-                let slot = (i + 1) as u8;
-                if let Ok(sec) = read_sector(t, dev_idx, feat_idx, entry.sector, info.sector_size) {
-                    profiles.push(parse_profile_sector(
-                        slot,
-                        entry.sector,
-                        entry.sector >= ROM_SECTOR_START,
-                        entry.enabled(),
-                        &sec,
-                        btn_count,
-                    ));
-                }
-            }
+    fn check_profile_format(&self) -> Result<()> {
+        if self.supports_profiles() {
+            Ok(())
+        } else {
+            Err(Error::Other(format!("未対応のプロファイル形式 ({}, {} bytes)", self.profile_format, self.sector_size)))
         }
-        for i in 1..=info.rom_profile_count {
-            let sector = ROM_SECTOR_START + u16::from(i);
-            if let Ok(sec) = read_sector(t, dev_idx, feat_idx, sector, info.sector_size) {
-                profiles.push(parse_profile_sector(
-                    i, sector, true, true, &sec, btn_count,
-                ));
+    }
+}
+
+fn read_profile(
+    t: &Transport,
+    dev_idx: u8,
+    feat_idx: u8,
+    info: &OnboardInfo,
+    slot: u8,
+    entry: DirEntry,
+) -> OnboardProfile {
+    let data = info.supports_profiles().then(|| {
+        read_sector(t, dev_idx, feat_idx, entry.sector, info.sector_size)
+    });
+    profile_from_read(slot, entry, usize::from(info.button_count), data)
+}
+
+fn profile_from_read(
+    slot: u8,
+    entry: DirEntry,
+    button_count: usize,
+    data: Option<Result<Vec<u8>>>,
+) -> OnboardProfile {
+    let rom = entry.sector >= ROM_SECTOR_START;
+    let status = match data {
+        Some(Ok(data)) if rom || crc_ok(&data) => {
+            return parse_profile_sector(slot, entry.sector, rom, entry.enabled(), &data, button_count);
+        }
+        Some(Ok(_)) => ProfileReadStatus::InvalidCrc,
+        Some(Err(error)) => ProfileReadStatus::Communication(error.to_string()),
+        None => ProfileReadStatus::Unsupported,
+    };
+    let mut profile = parse_profile_sector(slot, entry.sector, rom, entry.enabled(), &[], 0);
+    profile.read_status = status;
+    profile
+}
+
+pub fn read_snapshot(t: &Transport, dev_idx: u8, feat_idx: u8) -> Result<OnboardSnapshot> {
+    let info = read_info(t, dev_idx, feat_idx)?;
+    let (mode, active_sector) = read_active_profile(t, dev_idx, feat_idx)?;
+    let mut profiles = Vec::new();
+    let directory_status = if !(16..=4096).contains(&info.sector_size) {
+        ProfileReadStatus::Unsupported
+    } else {
+        match read_sector(t, dev_idx, feat_idx, DIRECTORY_SECTOR, info.sector_size) {
+            Ok(bytes) if crc_ok(&bytes) => {
+                for (i, entry) in parse_directory(&bytes).into_iter()
+                    .take(usize::from(info.profile_count)).enumerate()
+                {
+                    profiles.push(read_profile(t, dev_idx, feat_idx, &info, (i + 1) as u8, entry));
+                }
+                ProfileReadStatus::Ready
             }
+            Ok(_) => ProfileReadStatus::InvalidCrc,
+            Err(error) => ProfileReadStatus::Communication(error.to_string()),
+        }
+    };
+    for slot in 1..=info.rom_profile_count {
+        let entry = DirEntry { sector: ROM_SECTOR_START + u16::from(slot), flags: 1, extra: 0 };
+        if !profiles.iter().any(|p| p.sector == entry.sector) {
+            profiles.push(read_profile(t, dev_idx, feat_idx, &info, slot, entry));
         }
     }
 
-    Ok(OnboardSnapshot {
-        info,
-        mode,
-        active_sector,
-        active_dpi_index,
-        directory_crc_valid,
-        profiles,
-    })
+    let active_dpi_index = if mode == 2 {
+        Ok(None)
+    } else {
+        t.request20(dev_idx, feat_idx, func::GET_ACTIVE_DPI_INDEX, &[], TIMEOUT)
+            .map(|r| Some(r[0])).map_err(|e| e.to_string())
+    };
+    Ok(OnboardSnapshot { info, mode, active_sector, active_dpi_index, directory_status, profiles })
 }
 
 /// Switches onboard/host mode (1 = Onboard, 2 = Host) and verifies via readback.
@@ -687,11 +757,8 @@ pub fn set_active_profile(
             target.slot
         )));
     }
-    if !target.rom && target.crc_valid != Some(true) {
-        return Err(Error::Other(format!(
-            "スロット {} のCRCが不正なため切り替えを中止しました",
-            target.slot
-        )));
+    if let Some(issue) = target.read_status.issue() {
+        return Err(Error::Other(format!("スロット {} の切り替えを中止しました ({issue})", target.slot)));
     }
 
     if snap.is_host_mode() {
@@ -748,19 +815,34 @@ pub fn patch_report_rate_sector(original: &[u8], hz: u32) -> Result<Vec<u8>> {
 #[derive(Debug, Clone)]
 pub struct ProfileEdit {
     pub slot: u8,
+    pub enabled: bool,
     pub name: Option<String>,
-    pub dpi_levels: Vec<u16>,
+    pub dpi_levels: DpiStages,
     pub default_dpi_index: u8,
     pub report_rate_hz: u32,
     pub buttons: Option<Vec<[u8; 4]>>,
     pub leds: Option<[LedEffect; 2]>,
 }
 
+pub fn validate_profile_dpis(stages: &DpiStages, default: u8, supported: &[u16]) -> Result<()> {
+    if supported.is_empty() {
+        return Err(Error::Other("マウスの対応DPI一覧を取得できませんでした".into()));
+    }
+    if stages.get(usize::from(default)).copied().flatten().is_none() {
+        return Err(Error::Other("デフォルトDPIには入力済みのステージを選択してください".into()));
+    }
+    for (i, dpi) in stages.iter().enumerate() {
+        if let Some(dpi) = dpi.filter(|dpi| !supported.contains(dpi)) {
+            return Err(Error::Other(format!("ステージ {} の {dpi} DPI はセンサーの対応ステップに一致しません", i + 1)));
+        }
+    }
+    Ok(())
+}
+
 pub fn patch_profile_sector_full(
     original: &[u8],
     edit: &ProfileEdit,
-    dpi_min: u16,
-    dpi_max: u16,
+    supported: &[u16],
     button_count: usize,
 ) -> Result<Vec<u8>> {
     if original.len() < NAME_OFFSET + NAME_LEN + 2 {
@@ -771,19 +853,7 @@ pub fn patch_profile_sector_full(
             "対象プロファイルのCRCが不正なため書き込みを中止しました".into(),
         ));
     }
-    if edit.dpi_levels.is_empty() || edit.dpi_levels.len() > 5 {
-        return Err(Error::Other("DPIステージは1〜5個の範囲で指定してください".into()));
-    }
-    for &d in &edit.dpi_levels {
-        if d < dpi_min || d > dpi_max {
-            return Err(Error::Other(format!(
-                "DPI {d} が対応範囲 ({dpi_min}〜{dpi_max}) 外です"
-            )));
-        }
-    }
-    if usize::from(edit.default_dpi_index) >= edit.dpi_levels.len() {
-        return Err(Error::Other("デフォルトDPI番号が有効なステージ数を超えています".into()));
-    }
+    validate_profile_dpis(&edit.dpi_levels, edit.default_dpi_index, supported)?;
     let period_ms = match edit.report_rate_hz {
         1000 => 1u8,
         500 => 2,
@@ -799,13 +869,12 @@ pub fn patch_profile_sector_full(
     let mut data = original.to_vec();
     data[0] = period_ms;
     data[1] = edit.default_dpi_index;
-    if usize::from(data[2]) >= edit.dpi_levels.len() {
-        data[2] = 0;
+    // Keep the shift stage at its physical number. If its DPI was removed,
+    // use the selected default so the shift index always points to a populated stage.
+    if edit.dpi_levels.get(usize::from(data[2])).copied().flatten().is_none() {
+        data[2] = edit.default_dpi_index;
     }
-    for i in 0..5 {
-        let v = edit.dpi_levels.get(i).copied().unwrap_or(0);
-        data[3 + i * 2..5 + i * 2].copy_from_slice(&v.to_le_bytes());
-    }
+    write_dpi_stages(&mut data, edit.dpi_levels);
 
     if let Some(btns) = &edit.buttons {
         let count = button_count.min(MAX_BUTTONS).min(btns.len());
@@ -815,8 +884,10 @@ pub fn patch_profile_sector_full(
         }
     }
 
-    let name_bytes = encode_name(edit.name.as_deref());
-    data[NAME_OFFSET..NAME_OFFSET + NAME_LEN].copy_from_slice(&name_bytes);
+    let name_field = &mut data[NAME_OFFSET..NAME_OFFSET + NAME_LEN];
+    if decode_name(name_field).as_deref() != normalized_name(edit.name.as_deref()) {
+        name_field.copy_from_slice(&encode_name(edit.name.as_deref()));
+    }
 
     if let Some(leds) = &edit.leds {
         if data.len() >= LED_TABLE_OFFSET + LED_RECORD_SIZE * 2 + 2 {
@@ -833,21 +904,37 @@ pub fn patch_profile_sector_full(
     Ok(data)
 }
 
-fn save_backup(sector: u16, data: &[u8]) -> Result<PathBuf> {
+fn save_backup(unit_id: Option<&str>, sector: u16, data: &[u8]) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("GProTray").join("backups");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| Error::Other(format!("バックアップフォルダ作成失敗: {e}")))?;
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let path = dir.join(format!("sector_{sector:04x}_{ts}.bin"));
-    std::fs::write(&path, data)
-        .map_err(|e| Error::Other(format!("バックアップ書込失敗: {e}")))?;
-    Ok(path)
+    let unit = unit_id.filter(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or("unknown");
+    let dir = base.join("GProTray").join("backups").join(unit);
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    write_backup(&dir, sector, timestamp, data)
+        .map_err(|e| Error::Other(format!("バックアップ書込失敗: {e}")))
+}
+
+fn write_backup(dir: &Path, sector: u16, timestamp: u128, data: &[u8]) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    loop {
+        let sequence = BACKUP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = dir.join(format!("sector_{sector:04x}_{timestamp}_{pid}_{sequence}.bin"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(data).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(error);
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn write_sector_raw(
@@ -860,6 +947,11 @@ fn write_sector_raw(
     if sector >= ROM_SECTOR_START {
         return Err(Error::Other("ROMセクタへの書き込みは禁止されています".into()));
     }
+    t.check_functions(
+        dev_idx,
+        feat_idx,
+        &[func::WRITE_START, func::WRITE_DATA, func::WRITE_END, func::READ],
+    )?;
     let [sh, sl] = sector.to_be_bytes();
     let [lh, ll] = (data.len() as u16).to_be_bytes();
     t.request20(
@@ -887,146 +979,171 @@ fn write_sector_verified(
     original: &[u8],
 ) -> Result<()> {
     let size = new_data.len() as u16;
-    let outcome = write_sector_raw(t, dev_idx, feat_idx, sector, new_data)
-        .and_then(|()| read_sector(t, dev_idx, feat_idx, sector, size));
-    let reason = match outcome {
-        Ok(rb) if rb == new_data => return Ok(()),
-        Ok(_) => "読み戻しバイト列が一致しませんでした".to_string(),
-        Err(e) => e.to_string(),
-    };
-    let rolled_back = write_sector_raw(t, dev_idx, feat_idx, sector, original)
+    if let Err(error) = write_sector_raw(t, dev_idx, feat_idx, sector, new_data) {
+        let observed = match read_sector(t, dev_idx, feat_idx, sector, size) {
+            Ok(bytes) if bytes == new_data => return Ok(()),
+            Ok(bytes) if bytes == original => "元の内容を確認しました",
+            Ok(_) => "内容が一致しません。バックアップを確認してください",
+            Err(_) => "書き込み結果を確認できません。バックアップを確認してください",
+        };
+        return Err(Error::Other(format!("セクタ 0x{sector:04X} の書き込み中にエラー ({error})。{observed}")));
+    }
+    let readback = read_sector(t, dev_idx, feat_idx, sector, size).map_err(|error| {
+        Error::Other(format!("セクタ 0x{sector:04X} の書き込み後に確認できませんでした ({error})。バックアップを確認してください"))
+    })?;
+    if readback == new_data {
+        return Ok(());
+    }
+    let rolled_back = readback == original || write_sector_raw(t, dev_idx, feat_idx, sector, original)
         .and_then(|()| read_sector(t, dev_idx, feat_idx, sector, size))
         .is_ok_and(|rb| rb == original);
-    if rolled_back {
-        Err(Error::Other(format!(
-            "セクタ 0x{sector:04X} 書込検証失敗 ({reason})。元の設定を復元しました。"
-        )))
-    } else {
-        Err(Error::Other(format!(
-            "セクタ 0x{sector:04X} 書込検証失敗 ({reason})。バックアップを確認してください。"
-        )))
+    let status = if rolled_back { "元の内容を確認しました" } else { "バックアップを確認してください" };
+    Err(Error::Other(format!("セクタ 0x{sector:04X} の読み戻しが一致しません。{status}")))
+}
+
+fn read_user_directory(
+    t: &Transport, dev_idx: u8, feat_idx: u8, info: &OnboardInfo, slot: u8,
+) -> Result<(Vec<u8>, Vec<DirEntry>)> {
+    info.check_profile_format()?;
+    if slot == 0 || slot > info.profile_count {
+        return Err(Error::Other(format!("スロット {slot} は存在しません")));
     }
+    let original = read_sector(t, dev_idx, feat_idx, DIRECTORY_SECTOR, info.sector_size)?;
+    if !crc_ok(&original) {
+        return Err(Error::Other("ディレクトリのCRCが不正なため変更を中止しました".into()));
+    }
+    let entries = parse_directory(&original);
+    if !entries.get(usize::from(slot - 1)).is_some_and(|e| e.sector < ROM_SECTOR_START) {
+        return Err(Error::Other(format!("書き込み可能なスロット {slot} が見つかりません")));
+    }
+    Ok((original, entries))
+}
+
+fn patch_slot_enabled(
+    original: &[u8], mut entries: Vec<DirEntry>, slot: u8, enabled: bool, active_sector: u16,
+) -> Result<Vec<u8>> {
+    let entry = &mut entries[usize::from(slot - 1)];
+    if entry.enabled() == enabled {
+        return Ok(original.to_vec());
+    }
+    if !enabled && entry.sector == active_sector {
+        return Err(Error::Other("使用中のプロファイルは無効化できません。別のスロットに切り替えてください".into()));
+    }
+    *entry = with_enabled(*entry, enabled);
+    build_directory(&entries, original.len())
 }
 
 pub fn set_slot_enabled(
     t: &Transport,
     dev_idx: u8,
     feat_idx: u8,
+    unit_id: Option<&str>,
     slot: u8,
     enabled: bool,
 ) -> Result<()> {
-    let gi = t.request20(dev_idx, feat_idx, func::GET_INFO, &[], TIMEOUT)?;
-    let profile_count = gi[3];
-    let sector_size = u16::from_be_bytes([gi[7], gi[8]]);
-    if slot == 0 || slot > profile_count {
-        return Err(Error::Other(format!("スロット {slot} は存在しません")));
+    let info = read_info(t, dev_idx, feat_idx)?;
+    let (original, entries) = read_user_directory(t, dev_idx, feat_idx, &info, slot)?;
+    let (_, active) = read_active_profile(t, dev_idx, feat_idx)?;
+    let patched = patch_slot_enabled(&original, entries, slot, enabled, active)?;
+    if patched != original {
+        save_backup(unit_id, DIRECTORY_SECTOR, &original)?;
+        write_sector_verified(t, dev_idx, feat_idx, DIRECTORY_SECTOR, &patched, &original)?;
+        std::thread::sleep(SETTLE_DELAY);
     }
-
-    let dir_orig = read_sector(t, dev_idx, feat_idx, DIRECTORY_SECTOR, sector_size)?;
-    if !crc_ok(&dir_orig) {
-        return Err(Error::Other("ディレクトリのCRCが不正なため変更を中止しました".into()));
-    }
-    let mut entries = parse_directory(&dir_orig);
-    let idx = usize::from(slot - 1);
-    if idx >= entries.len() {
-        return Err(Error::Other(format!("スロット {slot} がディレクトリに存在しません")));
-    }
-
-    if !enabled {
-        let active_raw = t.request20(dev_idx, feat_idx, func::GET_ACTIVE_PROFILE, &[], TIMEOUT)?;
-        let active_sector = u16::from_be_bytes([active_raw[0], active_raw[1]]);
-        if entries[idx].sector == active_sector {
-            return Err(Error::Other(
-                "現在使用中のプロファイルは無効化できません。別のスロットに切り替えてから無効化してください。"
-                    .into(),
-            ));
-        }
-    }
-
-    entries[idx] = with_enabled(entries[idx], enabled);
-    let new_dir = build_directory(&entries, usize::from(sector_size))?;
-    if new_dir == dir_orig {
-        return Ok(());
-    }
-    save_backup(DIRECTORY_SECTOR, &dir_orig)?;
-    write_sector_verified(t, dev_idx, feat_idx, DIRECTORY_SECTOR, &new_dir, &dir_orig)?;
-    std::thread::sleep(SETTLE_DELAY);
     Ok(())
 }
 
 pub struct ProfileEditOutcome {
     pub sector: u16,
     pub changed_default_dpi: Option<u16>,
-    pub reloaded: bool,
+    pub reload_attempted: bool,
+    pub incomplete: Option<Error>,
+}
+
+impl ProfileEditOutcome {
+    pub fn record_followup_error(&mut self, message: String) {
+        self.incomplete = Some(match self.incomplete.take() {
+            Some(partial) => Error::Other(format!("{partial}。{message}")),
+            None => Error::Other(message).after("プロファイル設定は保存・検証済みです"),
+        });
+    }
 }
 
 fn changed_default_dpi(original: &[u8], patched: &[u8]) -> Option<u16> {
-    let default_dpi = |data: &[u8]| {
-        let offset = 3 + 2 * usize::from(data[1].min(4));
-        u16::from_le_bytes([data[offset], data[offset + 1]])
-    };
-    let previous = default_dpi(original);
-    let updated = default_dpi(patched);
-    (original[1] != patched[1] || previous != updated).then_some(updated)
+    let previous = read_dpi_stages(original).get(usize::from(original[1])).copied().flatten();
+    let updated = read_dpi_stages(patched).get(usize::from(patched[1])).copied().flatten();
+    if original[1] != patched[1] || previous != updated { updated } else { None }
 }
 
 pub fn apply_profile_edit(
     t: &Transport,
     dev_idx: u8,
     feat_idx: u8,
-    led_feat_idx: Option<u8>,
+    unit_id: Option<&str>,
     edit: &ProfileEdit,
-    dpi_min: u16,
-    dpi_max: u16,
+    supported: &[u16],
 ) -> Result<ProfileEditOutcome> {
-    let gi = t.request20(dev_idx, feat_idx, func::GET_INFO, &[], TIMEOUT)?;
-    let profile_count = gi[3];
-    let button_count = usize::from(gi[5]);
-    let sector_size = u16::from_be_bytes([gi[7], gi[8]]);
-    if edit.slot == 0 || edit.slot > profile_count {
-        return Err(Error::Other(format!("スロット {} は存在しません", edit.slot)));
+    let info = read_info(t, dev_idx, feat_idx)?;
+    let (dir_original, entries) = read_user_directory(t, dev_idx, feat_idx, &info, edit.slot)?;
+    let sector = entries[usize::from(edit.slot - 1)].sector;
+    let original = read_sector(t, dev_idx, feat_idx, sector, info.sector_size)?;
+    let patched = patch_profile_sector_full(&original, edit, supported, usize::from(info.button_count))?;
+    let (mode, active) = read_active_profile(t, dev_idx, feat_idx)?;
+    let dir_patched = patch_slot_enabled(&dir_original, entries, edit.slot, edit.enabled, active)?;
+    let profile_changed = patched != original;
+    let directory_changed = dir_patched != dir_original;
+
+    // Both originals must be backed up before the first flash write.
+    if profile_changed {
+        save_backup(unit_id, sector, &original)?;
+    }
+    if directory_changed {
+        save_backup(unit_id, DIRECTORY_SECTOR, &dir_original)?;
+    }
+    if profile_changed {
+        write_sector_verified(t, dev_idx, feat_idx, sector, &patched, &original)?;
     }
 
-    let dir = read_sector(t, dev_idx, feat_idx, DIRECTORY_SECTOR, sector_size)?;
-    if !crc_ok(&dir) {
-        return Err(Error::Other("ディレクトリのCRCが不正なため中止しました".into()));
-    }
-    let entries = parse_directory(&dir);
-    let entry = entries
-        .get(usize::from(edit.slot - 1))
-        .ok_or_else(|| Error::Other(format!("スロット {} が見つかりません", edit.slot)))?;
-    let sector = entry.sector;
-    if sector == 0 || sector >= ROM_SECTOR_START {
-        return Err(Error::Other("ROMセクタは編集できません".into()));
-    }
-
-    let original = read_sector(t, dev_idx, feat_idx, sector, sector_size)?;
-    let patched = patch_profile_sector_full(&original, edit, dpi_min, dpi_max, button_count)?;
-    if patched == original {
-        return Ok(ProfileEditOutcome { sector, changed_default_dpi: None, reloaded: false });
-    }
-    save_backup(sector, &original)?;
-    write_sector_verified(t, dev_idx, feat_idx, sector, &patched, &original)?;
-
-    let (mode, active_sector) = read_active_profile(t, dev_idx, feat_idx)?;
-    let reloaded = mode == 1 && active_sector == sector;
-    if reloaded {
-        t.request20(
-            dev_idx,
-            feat_idx,
-            func::SET_ACTIVE_PROFILE,
-            &sector.to_be_bytes(),
-            TIMEOUT,
-        )?;
-        std::thread::sleep(SETTLE_DELAY);
-    }
-
-    if edit.leds.is_some() {
-        if let Some(lf) = led_feat_idx {
-            let _ = release_led_sw_control(t, dev_idx, lf);
+    let mut outcome = ProfileEditOutcome {
+        sector,
+        changed_default_dpi: changed_default_dpi(&original, &patched),
+        reload_attempted: false,
+        incomplete: None,
+    };
+    if directory_changed {
+        let update_directory = (|| {
+            if !edit.enabled && read_active_profile(t, dev_idx, feat_idx)?.1 == sector {
+                return Err(Error::Other("編集中のスロットが使用中になりました".into()));
+            }
+            write_sector_verified(t, dev_idx, feat_idx, DIRECTORY_SECTOR, &dir_patched, &dir_original)
+        })();
+        if let Err(error) = update_directory {
+            let error = error.after("スロットの有効状態は確認できませんでした");
+            if !profile_changed {
+                return Err(error);
+            }
+            outcome.incomplete = Some(error.after("プロファイル本体は保存・検証済みです"));
         }
     }
-    Ok(ProfileEditOutcome { sector, changed_default_dpi: changed_default_dpi(&original, &patched), reloaded })
+    if profile_changed && mode == 1 && active == sector {
+        outcome.reload_attempted = true;
+        if let Err(error) = reload_active_profile(t, dev_idx, feat_idx, sector) {
+            outcome.record_followup_error(format!("プロファイル再適用失敗: {error}"));
+        }
+    }
+    Ok(outcome)
+}
+
+pub fn reload_active_profile(t: &Transport, dev_idx: u8, feat_idx: u8, sector: u16) -> Result<()> {
+    if read_active_profile(t, dev_idx, feat_idx)? != (1, sector) {
+        return Err(Error::Other("使用中のプロファイルが切り替わりました".into()));
+    }
+    t.request20(dev_idx, feat_idx, func::SET_ACTIVE_PROFILE, &sector.to_be_bytes(), TIMEOUT)?;
+    std::thread::sleep(SETTLE_DELAY);
+    if read_active_profile(t, dev_idx, feat_idx)? != (1, sector) {
+        return Err(Error::Other("再適用したプロファイルを確認できませんでした".into()));
+    }
+    Ok(())
 }
 
 /// Releases `0x8070` ColorLedEffects software control so onboard profile LEDs display immediately.
@@ -1039,174 +1156,114 @@ pub fn release_led_sw_control(t: &Transport, dev_idx: u8, led_feat_idx: u8) -> R
     Ok(())
 }
 
-pub fn set_onboard_rgb(
-    t: &Transport,
-    dev_idx: u8,
-    feat_idx: u8,
-    led_feat_idx: Option<u8>,
-    effect: LedEffect,
-) -> Result<()> {
-    let gi = t.request20(dev_idx, feat_idx, func::GET_INFO, &[], TIMEOUT)?;
-    let sector_size = u16::from_be_bytes([gi[7], gi[8]]);
-    let active_raw = t.request20(dev_idx, feat_idx, func::GET_ACTIVE_PROFILE, &[], TIMEOUT)?;
-    let active_sector = u16::from_be_bytes([active_raw[0], active_raw[1]]);
-    if active_sector == 0 || active_sector >= ROM_SECTOR_START {
-        return Err(Error::Other(
-            "有効なユーザープロファイルが選択されていないためRGB設定を保存できません".into(),
-        ));
-    }
-    let original = read_sector(t, dev_idx, feat_idx, active_sector, sector_size)?;
-    if !crc_ok(&original) {
-        return Err(Error::Other("プロファイルのCRCが不正なため中止しました".into()));
-    }
-    if original.len() < LED_TABLE_OFFSET + LED_RECORD_SIZE * 2 + 2 {
-        return Err(Error::Other("このプロファイル形式はオンボードLED変更に非対応です".into()));
-    }
-
-    let mut patched = original.clone();
-    let encoded = effect.encode();
-    for z in 0..2 {
-        let off = LED_TABLE_OFFSET + z * LED_RECORD_SIZE;
-        patched[off..off + LED_RECORD_SIZE].copy_from_slice(&encoded);
-    }
-    let n = patched.len();
-    let crc = crc16_ccitt(&patched[..n - 2]);
-    patched[n - 2..n].copy_from_slice(&crc.to_be_bytes());
-
-    if patched != original {
-        save_backup(active_sector, &original)?;
-        write_sector_verified(t, dev_idx, feat_idx, active_sector, &patched, &original)?;
-    }
-
-    t.request20(
-        dev_idx,
-        feat_idx,
-        func::SET_ACTIVE_PROFILE,
-        &active_sector.to_be_bytes(),
-        TIMEOUT,
-    )?;
-    std::thread::sleep(SETTLE_DELAY);
-
-    if let Some(lf) = led_feat_idx {
-        let _ = release_led_sw_control(t, dev_idx, lf);
-    }
-    Ok(())
+pub struct ActiveProfileSector {
+    pub sector: u16,
+    original: Vec<u8>,
 }
 
-/// Updates byte 0 (report rate period) of the currently active user profile sector,
-/// backs up the original sector, writes with CRC & readback verification, and reloads it.
-pub fn set_onboard_report_rate(
-    t: &Transport,
-    dev_idx: u8,
-    feat_idx: u8,
-    hz: u32,
-) -> Result<()> {
-    let gi = t.request20(dev_idx, feat_idx, func::GET_INFO, &[], TIMEOUT)?;
-    let sector_size = u16::from_be_bytes([gi[7], gi[8]]);
-    let active_raw = t.request20(dev_idx, feat_idx, func::GET_ACTIVE_PROFILE, &[], TIMEOUT)?;
-    let active_sector = u16::from_be_bytes([active_raw[0], active_raw[1]]);
-    if active_sector == 0 || active_sector >= ROM_SECTOR_START {
-        return Err(Error::Other(
-            "有効なユーザープロファイルが選択されていないためポーリングレートを変更できません".into(),
-        ));
+impl ActiveProfileSector {
+    pub fn read(t: &Transport, dev_idx: u8, feat_idx: u8) -> Result<Self> {
+        let info = read_info(t, dev_idx, feat_idx)?;
+        info.check_profile_format()?;
+        let (mode, sector) = read_active_profile(t, dev_idx, feat_idx)?;
+        if mode != 1 || sector == 0 || sector >= ROM_SECTOR_START {
+            return Err(Error::Other("書き込み可能なオンボードプロファイルが選択されていません".into()));
+        }
+        let original = read_sector(t, dev_idx, feat_idx, sector, info.sector_size)?;
+        if !crc_ok(&original) {
+            return Err(Error::Other("プロファイルのCRCが不正なため変更を中止しました".into()));
+        }
+        Ok(Self { sector, original })
     }
-    let original = read_sector(t, dev_idx, feat_idx, active_sector, sector_size)?;
-    let patched = patch_report_rate_sector(&original, hz)?;
-    if patched == original {
-        return Ok(());
+
+    pub fn patch_rgb(&self, effect: LedEffect) -> Result<Vec<u8>> {
+        if self.original.len() < LED_TABLE_OFFSET + LED_RECORD_SIZE * 2 + 2 {
+            return Err(Error::Other("このプロファイル形式はオンボードLED変更に非対応です".into()));
+        }
+        let mut data = self.original.clone();
+        let encoded = effect.encode();
+        for z in 0..2 {
+            let off = LED_TABLE_OFFSET + z * LED_RECORD_SIZE;
+            data[off..off + LED_RECORD_SIZE].copy_from_slice(&encoded);
+        }
+        update_crc(&mut data);
+        Ok(data)
     }
-    save_backup(active_sector, &original)?;
-    write_sector_verified(t, dev_idx, feat_idx, active_sector, &patched, &original)?;
-    t.request20(
-        dev_idx,
-        feat_idx,
-        func::SET_ACTIVE_PROFILE,
-        &active_sector.to_be_bytes(),
-        TIMEOUT,
-    )?;
-    std::thread::sleep(SETTLE_DELAY);
-    Ok(())
+
+    pub fn patch_rate(&self, hz: u32) -> Result<Vec<u8>> {
+        patch_report_rate_sector(&self.original, hz)
+    }
+
+    pub fn default_dpi_change(&self, dpi: u16) -> Result<DefaultDpiChange> {
+        DefaultDpiChange::new(read_dpi_stages(&self.original), self.original[1], dpi)
+    }
+
+    pub fn save<T>(
+        &self, t: &Transport, dev_idx: u8, feat_idx: u8, unit_id: Option<&str>, patched: &[u8],
+        before_write: impl FnOnce() -> Result<T>,
+    ) -> Result<(bool, T)> {
+        let changed = patched != self.original;
+        if changed {
+            save_backup(unit_id, self.sector, &self.original)?;
+        }
+        if read_active_profile(t, dev_idx, feat_idx)? != (1, self.sector) {
+            return Err(Error::Other("書き込み前に使用中のプロファイルが切り替わりました".into()));
+        }
+        let live = before_write()?;
+        if changed {
+            write_sector_verified(t, dev_idx, feat_idx, self.sector, patched, &self.original)?;
+        }
+        Ok((changed, live))
+    }
+
+    pub fn patch_default_dpi(&self, dpi: u16) -> Result<Vec<u8>> {
+        patch_default_dpi_sector(&self.original, dpi)
+    }
 }
 
-/// Saves `dpi` as the default DPI of the currently active user profile sector.
-/// If `dpi` already exists in the profile's 5 stages, selects that stage as default;
-/// otherwise updates the current default stage to `dpi`.
-pub fn patch_default_dpi_sector(
-    original: &[u8],
-    dpi: u16,
-    dpi_min: u16,
-    dpi_max: u16,
-) -> Result<Vec<u8>> {
-    if original.len() < 0x20 {
-        return Err(Error::Other("プロファイルセクタのサイズが不正です".into()));
-    }
-    if !crc_ok(original) {
-        return Err(Error::Other(
-            "現在のオンボードプロファイルのCRCが不正なため書き込みを中止しました".into(),
-        ));
-    }
-    if dpi < dpi_min || dpi > dpi_max {
-        return Err(Error::Other(format!(
-            "DPI {dpi} が対応範囲 ({dpi_min}〜{dpi_max}) 外です"
-        )));
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultDpiChange {
+    pub before: DpiStages,
+    pub after: DpiStages,
+    pub previous_default: u8,
+    pub default: u8,
+}
 
-    let mut dpis = [0u16; 5];
-    for (i, slot) in dpis.iter_mut().enumerate() {
-        *slot = u16::from_le_bytes([original[3 + i * 2], original[4 + i * 2]]);
+impl DefaultDpiChange {
+    pub fn new(before: DpiStages, previous_default: u8, dpi: u16) -> Result<Self> {
+        if dpi == 0 || dpi == 0xFFFF || usize::from(previous_default) >= before.len() {
+            return Err(Error::Other("オンボード初期DPIまたはステージ番号が不正です".into()));
+        }
+        let mut after = before;
+        // Keep the selected stage if it already holds the requested DPI.
+        let default = if before[usize::from(previous_default)] == Some(dpi) {
+            previous_default
+        } else if let Some(index) = before.iter().position(|v| *v == Some(dpi)) {
+            index as u8
+        } else {
+            after[usize::from(previous_default)] = Some(dpi);
+            previous_default
+        };
+        Ok(Self { before, after, previous_default, default })
     }
+}
 
-    let new_default_idx = if let Some(existing) = dpis.iter().position(|&v| v == dpi) {
-        existing as u8
-    } else {
-        let idx = usize::from(original[1]).min(4);
-        dpis[idx] = dpi;
-        idx as u8
-    };
+fn update_crc(data: &mut [u8]) {
+    let n = data.len();
+    let crc = crc16_ccitt(&data[..n - 2]);
+    data[n - 2..].copy_from_slice(&crc.to_be_bytes());
+}
 
+fn patch_default_dpi_sector(original: &[u8], dpi: u16) -> Result<Vec<u8>> {
+    if original.len() < 0x20 || !crc_ok(original) {
+        return Err(Error::Other("オンボードプロファイルのサイズまたはCRCが不正です".into()));
+    }
+    let change = DefaultDpiChange::new(read_dpi_stages(original), original[1], dpi)?;
     let mut patched = original.to_vec();
-    patched[1] = new_default_idx;
-    for (i, &v) in dpis.iter().enumerate() {
-        patched[3 + i * 2..5 + i * 2].copy_from_slice(&v.to_le_bytes());
-    }
-    let n = patched.len();
-    let crc = crc16_ccitt(&patched[..n - 2]);
-    patched[n - 2..n].copy_from_slice(&crc.to_be_bytes());
+    patched[1] = change.default;
+    write_dpi_stages(&mut patched, change.after);
+    update_crc(&mut patched);
     Ok(patched)
-}
-
-pub fn save_default_dpi_to_active_profile(
-    t: &Transport,
-    dev_idx: u8,
-    feat_idx: u8,
-    dpi: u16,
-    dpi_min: u16,
-    dpi_max: u16,
-) -> Result<()> {
-    let gi = t.request20(dev_idx, feat_idx, func::GET_INFO, &[], TIMEOUT)?;
-    let sector_size = u16::from_be_bytes([gi[7], gi[8]]);
-    let active_raw = t.request20(dev_idx, feat_idx, func::GET_ACTIVE_PROFILE, &[], TIMEOUT)?;
-    let active_sector = u16::from_be_bytes([active_raw[0], active_raw[1]]);
-    if active_sector == 0 || active_sector >= ROM_SECTOR_START {
-        return Err(Error::Other(
-            "有効なユーザープロファイルが選択されていないため初期DPIを保存できません".into(),
-        ));
-    }
-    let original = read_sector(t, dev_idx, feat_idx, active_sector, sector_size)?;
-    let patched = patch_default_dpi_sector(&original, dpi, dpi_min, dpi_max)?;
-    if patched != original {
-        save_backup(active_sector, &original)?;
-        write_sector_verified(t, dev_idx, feat_idx, active_sector, &patched, &original)?;
-    }
-    t.request20(
-        dev_idx,
-        feat_idx,
-        func::SET_ACTIVE_PROFILE,
-        &active_sector.to_be_bytes(),
-        TIMEOUT,
-    )?;
-    std::thread::sleep(SETTLE_DELAY);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1237,10 +1294,10 @@ mod tests {
         s[253..255].copy_from_slice(&crc.to_be_bytes());
 
         let parsed = parse_profile_sector(1, 0x0001, false, true, &s, 8);
-        assert_eq!(parsed.crc_valid, Some(true));
+        assert_eq!(parsed.read_status, ProfileReadStatus::Ready);
         assert_eq!(parsed.report_rate_hz, Some(1000));
         assert_eq!(parsed.default_dpi_index, 1);
-        assert_eq!(parsed.dpi_levels, vec![400, 800, 1600, 3200]);
+        assert_eq!(parsed.dpi_levels, [Some(400), Some(800), Some(1600), Some(3200), None]);
         assert_eq!(parsed.name.as_deref(), Some("Default"));
         assert_eq!(parsed.buttons.len(), 8);
         assert_eq!(parsed.buttons[0], [0x80, 0x01, 0x00, 0x01]);
@@ -1297,8 +1354,9 @@ mod tests {
 
         let edit = ProfileEdit {
             slot: 1,
+            enabled: true,
             name: Some("FPS".into()),
-            dpi_levels: vec![400, 800, 1600],
+            dpi_levels: [Some(400), Some(800), Some(1600), None, None],
             default_dpi_index: 1,
             report_rate_hz: 500,
             buttons: Some(vec![[0x80, 0x01, 0x00, 0x01]; 8]),
@@ -1307,11 +1365,11 @@ mod tests {
                 LedEffect::Off,
             ]),
         };
-        let patched = patch_profile_sector_full(&s, &edit, 100, 25600, 8).unwrap();
+        let patched = patch_profile_sector_full(&s, &edit, &[400, 800, 1600], 8).unwrap();
         let parsed = parse_profile_sector(1, 1, false, true, &patched, 8);
-        assert_eq!(parsed.crc_valid, Some(true));
+        assert_eq!(parsed.read_status, ProfileReadStatus::Ready);
         assert_eq!(parsed.name.as_deref(), Some("FPS"));
-        assert_eq!(parsed.dpi_levels, vec![400, 800, 1600]);
+        assert_eq!(parsed.dpi_levels, [Some(400), Some(800), Some(1600), None, None]);
         assert_eq!(parsed.report_rate_hz, Some(500));
         assert_eq!(parsed.leds.len(), 2);
         assert_eq!(parsed.leds[0], LedEffect::Fixed { r: 0x00, g: 0xD4, b: 0xFF });
@@ -1337,6 +1395,126 @@ mod tests {
     }
 
     #[test]
+    fn sparse_stages_keep_default_and_shift_slot_numbers() {
+        let mut original = vec![0xFF; 255];
+        original[1] = 2;
+        original[2] = 3;
+        let stages = [Some(400), None, Some(800), Some(1600), None];
+        write_dpi_stages(&mut original, stages);
+        update_crc(&mut original);
+        let parsed = parse_profile_sector(1, 1, false, true, &original, 8);
+        assert_eq!(parsed.dpi_levels, stages);
+        assert_eq!(parsed.default_dpi(), Some(800));
+        assert_eq!(parsed.shift_dpi_index, 3);
+
+        let mut edit = ProfileEdit {
+            slot: 1,
+            enabled: true,
+            name: None,
+            dpi_levels: stages,
+            default_dpi_index: 2,
+            report_rate_hz: 1000,
+            buttons: None,
+            leds: None,
+        };
+        let supported = [400, 800, 1600];
+        let patched = patch_profile_sector_full(&original, &edit, &supported, 8).unwrap();
+        assert_eq!(patched[1], 2);
+        assert_eq!(patched[2], 3);
+        assert_eq!(&patched[5..7], &[0xFF, 0xFF]);
+        edit.dpi_levels[3] = None;
+        let patched = patch_profile_sector_full(&original, &edit, &supported, 8).unwrap();
+        assert_eq!(patched[2], 2);
+        edit.default_dpi_index = 1;
+        assert!(patch_profile_sector_full(&original, &edit, &supported, 8).is_err());
+        edit.default_dpi_index = 2;
+        edit.dpi_levels[1] = Some(775);
+        assert!(patch_profile_sector_full(&original, &edit, &supported, 8).is_err());
+        edit.dpi_levels[1] = None;
+        assert!(patch_profile_sector_full(&original, &edit, &[], 8).is_err());
+    }
+
+    #[test]
+    fn unicode_profile_names_round_trip_without_splitting_surrogates() {
+        for name in [
+            "日本語のプロファイル".to_string(),
+            "作業用🖱️".to_string(),
+            format!("{}🖱", "あ".repeat(21)),
+            "あ".repeat(23),
+        ] {
+            assert_eq!(decode_name(&encode_name(Some(&name))).as_deref(), Some(name.as_str()));
+        }
+        let prefix = "あ".repeat(22);
+        let too_long = format!("{prefix}🖱");
+        assert_eq!(decode_name(&encode_name(Some(&too_long))).as_deref(), Some(prefix.as_str()));
+        assert_eq!(decode_name(&[0xFF; NAME_LEN]), None);
+    }
+
+    #[test]
+    fn directory_preflight_rejects_disabling_the_active_or_last_slot() {
+        let entries = vec![
+            DirEntry { sector: 1, flags: 1, extra: 0 },
+            DirEntry { sector: 2, flags: 1, extra: 0 },
+        ];
+        let original = build_directory(&entries, 255).unwrap();
+        assert!(patch_slot_enabled(&original, entries.clone(), 1, false, 1).is_err());
+        let patched = patch_slot_enabled(&original, entries, 2, false, 1).unwrap();
+        assert!(crc_ok(&patched));
+        assert!(!parse_directory(&patched)[1].enabled());
+        assert!(patch_slot_enabled(&patched, parse_directory(&patched), 1, false, 0).is_err());
+    }
+
+    #[test]
+    fn slot_read_errors_keep_the_slot_and_hide_unverified_values() {
+        let entry = DirEntry { sector: 3, flags: 1, extra: 0 };
+        let mut data = vec![0; 255];
+        data[1] = 1;
+        write_dpi_stages(&mut data, [None, Some(800), None, None, None]);
+        update_crc(&mut data);
+        let ready = profile_from_read(4, entry, 8, Some(Ok(data.clone())));
+        assert_eq!(ready.read_status, ProfileReadStatus::Ready);
+        assert_eq!(ready.default_dpi(), Some(800));
+
+        data[3] ^= 1;
+        let status = [
+            (profile_from_read(4, entry, 8, Some(Ok(data))), ProfileReadStatus::InvalidCrc),
+            (profile_from_read(4, entry, 8, Some(Err(Error::Timeout))), ProfileReadStatus::Communication(Error::Timeout.to_string())),
+            (profile_from_read(4, entry, 8, None), ProfileReadStatus::Unsupported),
+        ];
+        for (profile, expected) in status {
+            assert_eq!((profile.slot, profile.sector, profile.enabled), (4, 3, true));
+            assert_eq!(profile.read_status, expected);
+            assert_eq!(profile.default_dpi(), None);
+        }
+    }
+
+    #[test]
+    fn concurrent_backups_at_the_same_timestamp_keep_all_bytes() {
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("gpro-tray-test-{}-{timestamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let pid = std::process::id();
+        let sequence = BACKUP_SEQUENCE.load(Ordering::Relaxed);
+        let existing = dir.join(format!("sector_0001_{timestamp}_{pid}_{sequence}.bin"));
+        std::fs::write(&existing, [0xFF]).unwrap();
+        let paths: Vec<_> = std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..4u8).map(|byte| {
+                let dir = &dir;
+                scope.spawn(move || (byte, write_backup(dir, 1, timestamp, &[byte]).unwrap()))
+            }).collect();
+            tasks.into_iter().map(|task| task.join().unwrap()).collect()
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+        assert_eq!(std::fs::read(&existing).unwrap(), [0xFF]);
+        std::fs::remove_file(existing).unwrap();
+        for (byte, path) in paths {
+            assert_eq!(std::fs::read(&path).unwrap(), [byte]);
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn includes_standard_keys_like_f5_and_page_up() {
         let presets = button_presets();
         assert!(presets.iter().any(|p| p.raw == [0x80, 0x02, 0x00, 0x3E] && p.label == "キー: F5"));
@@ -1357,13 +1535,13 @@ mod tests {
         s[253..255].copy_from_slice(&crc.to_be_bytes());
 
         // Existing stage (1600 at index 2) -> switches default index without overwriting stages
-        let p1 = patch_default_dpi_sector(&s, 1600, 100, 25600).unwrap();
+        let p1 = patch_default_dpi_sector(&s, 1600).unwrap();
         assert!(crc_ok(&p1));
         assert_eq!(p1[1], 2);
         assert_eq!(u16::from_le_bytes([p1[5], p1[6]]), 800);
 
         // New custom value (1200) -> updates default slot 1 to 1200
-        let p2 = patch_default_dpi_sector(&s, 1200, 100, 25600).unwrap();
+        let p2 = patch_default_dpi_sector(&s, 1200).unwrap();
         assert!(crc_ok(&p2));
         assert_eq!(p2[1], 1);
         assert_eq!(u16::from_le_bytes([p2[5], p2[6]]), 1200);
