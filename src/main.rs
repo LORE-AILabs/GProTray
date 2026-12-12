@@ -5,6 +5,7 @@ mod cli;
 mod dpi_restore;
 mod editor_ui;
 mod hidpp;
+mod icon_data;
 mod mouse;
 mod onboard;
 mod tray;

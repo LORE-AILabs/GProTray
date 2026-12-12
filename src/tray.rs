@@ -274,38 +274,7 @@ fn with_ctx<R>(f: impl FnOnce(&mut AppContext) -> R) -> Option<R> {
 fn create_tray_icon() -> HICON {
     const W: i32 = 32;
     const H: i32 = 32;
-    let mut pixels = vec![0u32; (W * H) as usize];
-
-    for y in 0..H {
-        for x in 0..W {
-            let dx = (x as f32) - 15.5;
-            let dy = (y as f32) - 15.5;
-            let r = (dx * dx + dy * dy).sqrt();
-            if r <= 14.5 {
-                let mut color = if r >= 13.0 {
-                    0xFF_00_B4_D8u32
-                } else {
-                    0xFF_1E_22_2Au32
-                };
-
-                let in_body = (dx / 6.2).powi(2) + ((dy - 0.8) / 9.2).powi(2) <= 1.0;
-                if in_body {
-                    if dy < -1.0 && dx.abs() < 1.1 {
-                        color = if dy > -5.8 {
-                            0xFF_00_D4_FF
-                        } else {
-                            0xFF_1E_22_2A
-                        };
-                    } else if (dy + 1.0).abs() < 0.75 {
-                        color = 0xFF_1E_22_2A;
-                    } else {
-                        color = 0xFF_F0_F4_F8;
-                    }
-                }
-                pixels[(y * W + x) as usize] = color;
-            }
-        }
-    }
+    let pixels = crate::icon_data::ICON_PIXELS;
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
