@@ -27,7 +27,7 @@ extern "system" {
 use crate::onboard::{
     button_presets, decode_button_label, format_key_combo, g_pro_button_slot_name,
     named_hid_keys, validate_profile_dpis, ButtonPreset, OnboardProfile, OnboardSnapshot, ProfileEdit,
-    ProfileReadStatus,
+    ProfileReadStatus, ProfileRevision,
 };
 use crate::win_hid::str_to_utf16_z;
 
@@ -67,7 +67,7 @@ const ID_CANCEL_BTN: usize = 191;
 
 const RATES: [u32; 4] = [1000, 500, 250, 125];
 
-pub type SaveCallback = Box<dyn Fn(ProfileEdit) + Send + 'static>;
+pub type SaveCallback = Box<dyn Fn(ProfileEdit, ProfileRevision) + Send + 'static>;
 
 struct EditorState {
     hwnd: HWND,
@@ -186,7 +186,7 @@ fn load_slot_into_controls(st: &mut EditorState, idx: usize) {
     };
 
     let is_active = p.sector == st.active_sector;
-    let can_edit = p.read_status == ProfileReadStatus::Ready;
+    let can_edit = p.read_status == ProfileReadStatus::Ready && p.crc.is_some();
     unsafe {
         EnableWindow(st.save_button, i32::from(can_edit));
         SendMessageW(
@@ -284,7 +284,7 @@ fn apply_custom_key_to_button(st: &mut EditorState) {
 }
 
 fn handle_save(hwnd: HWND) {
-    let validation: Result<ProfileEdit, String> = (|| {
+    let validation: Result<(ProfileEdit, ProfileRevision), String> = (|| {
         let guard = EDITOR
             .lock()
             .map_err(|_| "内部状態ロックエラー".to_string())?;
@@ -331,7 +331,9 @@ fn handle_save(hwnd: HWND) {
             buttons.push(raw);
         }
 
-        Ok(ProfileEdit {
+        let crc = prof.crc.ok_or("編集中のプロファイルの CRC を確認できません")?;
+        let revision = ProfileRevision { sector: prof.sector, crc, enabled: prof.enabled };
+        Ok((ProfileEdit {
             slot: prof.slot,
             enabled,
             name,
@@ -340,10 +342,10 @@ fn handle_save(hwnd: HWND) {
             report_rate_hz,
             buttons: Some(buttons),
             leds: None,
-        })
+        }, revision))
     })();
 
-    let parsed = match validation {
+    let (parsed, revision) = match validation {
         Ok(v) => v,
         Err(err_msg) => {
             msgbox(hwnd, "入力エラー", &err_msg, MB_OK | MB_ICONERROR);
@@ -372,7 +374,7 @@ fn handle_save(hwnd: HWND) {
         .ok()
         .and_then(|mut g| g.take().map(|st| st.on_save));
     if let Some(cb) = on_save {
-        cb(parsed);
+        cb(parsed, revision);
     }
     unsafe { DestroyWindow(hwnd) };
 }
@@ -433,19 +435,21 @@ pub fn is_dialog_message(msg: &mut MSG) -> bool {
     unsafe { IsDialogMessageW(hwnd, msg) != 0 }
 }
 
+pub fn focus_existing() -> bool {
+    let existing = EDITOR.lock().ok().and_then(|guard| guard.as_ref().map(|st| st.hwnd));
+    if let Some(hwnd) = existing {
+        unsafe { SetForegroundWindow(hwnd) };
+    }
+    existing.is_some()
+}
+
 pub fn open_editor(
     onboard: &OnboardSnapshot,
     supported_dpis: Vec<u16>,
     initial_slot: Option<u8>,
     on_save: SaveCallback,
 ) {
-    // If already open, bring existing window to front.
-    let existing = EDITOR
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|st| st.hwnd));
-    if let Some(hwnd) = existing {
-        unsafe { SetForegroundWindow(hwnd) };
+    if focus_existing() {
         return;
     }
 
@@ -902,6 +906,7 @@ mod tests {
                 rom: false,
                 enabled: true,
                 read_status: ProfileReadStatus::Ready,
+                crc: Some(1),
                 name: Some("Test".into()),
                 report_rate_hz: Some(1000),
                 default_dpi_index: 1,
@@ -912,7 +917,7 @@ mod tests {
             }],
         };
 
-        open_editor(&ob, vec![400, 800, 1600], Some(1), Box::new(|_| {}));
+        open_editor(&ob, vec![400, 800, 1600], Some(1), Box::new(|_, _| {}));
 
         let hwnd = EDITOR
             .lock()

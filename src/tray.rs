@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_ERROR, NIIF_INFO,
     NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW,
     NOTIFYICONDATAW_0, NOTIFYICON_VERSION_4,
 };
@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W,
     HDEVNOTIFY, HICON, HMENU, ICONINFO, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE,
     WM_DESTROY, WM_DEVICECHANGE, WM_NULL, WM_POWERBROADCAST, WM_TIMER, WNDCLASSEXW,
     WS_OVERLAPPEDWINDOW,
 };
@@ -43,14 +43,16 @@ use crate::dpi_restore::{
 };
 use crate::editor_ui;
 use crate::hidpp::{EventSink, HidppEvent, REPORT_LONG, REPORT_SHORT};
-use crate::mouse::{feature, ConnectionStatus, MouseManager, MouseSnapshot};
-use crate::onboard::{DefaultDpiChange, LedEffect, OnboardProfile, ProfileEdit, ProfileReadStatus};
+use crate::mouse::{feature, ConnectionStatus, DeviceTarget, MouseManager, MouseSnapshot, WriteTarget};
+use crate::onboard::{DefaultDpiChange, LedEffect, OnboardProfile, ProfileEdit, ProfileRead, ProfileReadStatus, ProfileRevision};
 use crate::win_hid::str_to_utf16_z;
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_STATE_UPDATED: u32 = WM_APP + 2;
 const WM_HID_EVENT: u32 = WM_APP + 3;
 const WM_OP_FEEDBACK: u32 = WM_APP + 4;
+const WM_EDITOR_READY: u32 = WM_APP + 5;
+const WM_WORKER_STOPPED: u32 = WM_APP + 6;
 
 const TIMER_HID_RESCAN: usize = 1;
 const TIMER_WAKE_RESCAN: usize = 2;
@@ -151,25 +153,90 @@ const RGB_PRESETS: &[(&str, LedEffect)] = &[
 ];
 
 enum WorkerCmd {
-    Rescan(ScanReason, Instant),
+    Wake,
     Cli(cli::Setting, u32),
-    SetDpi(u16),
-    SaveDpiOnboard { scope: DpiScope, dpi: u16, change: DefaultDpiChange },
-    SetReportRate(u32),
-    SetProfile(u16),
-    SetOnboardMode(bool),
-    SetSlotEnabled(u8, bool),
-    SaveProfile(ProfileEdit),
-    SetRgb(LedEffect),
-    Shutdown,
+    OpenEditor(DeviceTarget),
+    SetDpi(WriteTarget, u16),
+    SaveDpiOnboard { target: WriteTarget, scope: DpiScope, dpi: u16, change: DefaultDpiChange },
+    SetReportRate(WriteTarget, u32),
+    SetProfile(WriteTarget, u8, u16),
+    SetOnboardMode(WriteTarget),
+    SetSlotEnabled(WriteTarget, u8, u16, bool),
+    SaveProfile(DeviceTarget, ProfileRevision, ProfileEdit),
+    SetRgb(WriteTarget, LedEffect),
+}
+
+#[derive(Clone, Copy)]
+struct ScanRequest {
+    reason: ScanReason,
+    occurred: Instant,
+    manual: bool,
+    usb: bool,
+    hid: bool,
+}
+
+impl ScanRequest {
+    fn new(reason: ScanReason, occurred: Instant) -> Self {
+        Self {
+            reason,
+            occurred,
+            manual: reason == ScanReason::Manual,
+            usb: reason == ScanReason::Usb,
+            hid: reason == ScanReason::Hid,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        fn priority(reason: ScanReason) -> u8 {
+            match reason {
+                ScanReason::Resume => 4,
+                ScanReason::Usb | ScanReason::Receiver => 3,
+                ScanReason::Startup => 2,
+                ScanReason::Manual => 1,
+                ScanReason::Hid => 0,
+            }
+        }
+        if (priority(other.reason), other.occurred) > (priority(self.reason), self.occurred) {
+            self.reason = other.reason;
+            self.occurred = other.occurred;
+        }
+        self.manual |= other.manual;
+        self.usb |= other.usb;
+        self.hid |= other.hid;
+    }
+}
+
+#[derive(Clone, Default)]
+struct WorkerSignals {
+    stop: Arc<AtomicBool>,
+    scan: Arc<Mutex<Option<ScanRequest>>>,
+    editor: Arc<Mutex<Option<MouseSnapshot>>>,
+}
+
+impl WorkerSignals {
+    fn queue_scan(&self, tx: &Sender<WorkerCmd>, reason: ScanReason, occurred: Instant) {
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut pending) = self.scan.lock() {
+            let request = ScanRequest::new(reason, occurred);
+            if let Some(existing) = pending.as_mut() {
+                existing.merge(request);
+            } else {
+                *pending = Some(request);
+                let _ = tx.send(WorkerCmd::Wake);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct MenuSelections {
+    target: Option<WriteTarget>,
     dpis: Vec<u16>,
     rates: Vec<u32>,
-    sectors: Vec<u16>,
-    slot_toggles: Vec<(u8, bool)>,
+    sectors: Vec<(u8, u16)>,
+    slot_toggles: Vec<(u8, u16, bool)>,
 }
 
 struct OpFeedback {
@@ -191,7 +258,7 @@ struct AppContext {
     busy: Arc<AtomicBool>,
     restore_status: Arc<Mutex<RestoreStatus>>,
     cmd_tx: Sender<WorkerCmd>,
-    worker: Option<JoinHandle<()>>,
+    signals: WorkerSignals,
 }
 
 unsafe impl Send for AppContext {}
@@ -303,7 +370,7 @@ fn make_nid(hwnd: HWND, hicon: HICON, tooltip: &str) -> NOTIFYICONDATAW {
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
-    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     nid.uCallbackMessage = WM_TRAY_CALLBACK;
     nid.hIcon = hicon;
     nid.Anonymous = NOTIFYICONDATAW_0 {
@@ -336,8 +403,11 @@ fn format_tooltip(snap: &MouseSnapshot) -> String {
 }
 
 fn add_or_update_tray(hwnd: HWND, hicon: HICON, add: bool, snap: &MouseSnapshot) {
-    let tip = format_tooltip(snap);
-    let mut nid = make_nid(hwnd, hicon, &tip);
+    register_tray(hwnd, hicon, &format_tooltip(snap), add);
+}
+
+fn register_tray(hwnd: HWND, hicon: HICON, tip: &str, add: bool) {
+    let mut nid = make_nid(hwnd, hicon, tip);
     unsafe {
         if add {
             Shell_NotifyIconW(NIM_ADD, &mut nid);
@@ -464,13 +534,14 @@ fn restore_label(snap: &MouseSnapshot, status: &RestoreStatus) -> String {
 }
 
 fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &str) -> (MenuSelections, usize) {
-    let mut sel = MenuSelections::default();
+    let mut sel = MenuSelections { target: snap.write_target(), ..Default::default() };
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return (sel, 0);
     }
 
     let connected = snap.status == ConnectionStatus::Connected && !is_busy;
+    let writable = connected && sel.target.is_some();
 
     let header = if is_busy {
         "GProTray (反映中...)"
@@ -486,6 +557,9 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
         ConnectionStatus::Disconnected => "マウス未接続".into(),
     };
     append_text(menu, MF_STRING | MF_GRAYED, 0, &status_line);
+    if connected && !writable {
+        append_text(menu, MF_STRING | MF_GRAYED, 0, "設定は読み取り専用です");
+    }
 
     if snap.status == ConnectionStatus::Connected {
         let current = snap.dpi.as_ref().map(|dpi| dpi.current.to_string()).unwrap_or_else(|| "不明".into());
@@ -527,7 +601,7 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
     append_sep(menu);
 
     // DPI submenu
-    if connected {
+    if writable {
         if let Some(dpi) = &snap.dpi {
             sel.dpis = build_dpi_choices(snap);
             let sub = unsafe { CreatePopupMenu() };
@@ -560,7 +634,7 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
     }
 
     // Polling rate submenu
-    if connected {
+    if writable {
         if let Some(rate) = &snap.report_rate {
             sel.rates = rate.supported_hz.clone();
             let sub = unsafe { CreatePopupMenu() };
@@ -586,7 +660,7 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
         if let Some(ob) = &snap.onboard {
             let sub = unsafe { CreatePopupMenu() };
             if ob.is_host_mode() {
-                append_text(sub, MF_STRING, ID_MODE_ONBOARD, "オンボードモードへ切替");
+                append_text(sub, MF_STRING | if writable { 0 } else { MF_GRAYED }, ID_MODE_ONBOARD, "オンボードモードへ切替");
                 append_sep(sub);
             }
             if let Some(issue) = ob.directory_status.issue() {
@@ -614,10 +688,11 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
                 };
                 let active = !ob.is_host_mode() && ob.active_sector == p.sector;
                 let checked = if active { MF_CHECKED } else { MF_UNCHECKED };
-                let clickable = !p.rom && p.enabled && issue.is_none();
+                let clickable = writable && !p.rom && p.enabled
+                    && matches!(p.read_status, ProfileReadStatus::Ready | ProfileReadStatus::NotLoaded);
                 if clickable {
                     let idx = sel.sectors.len();
-                    sel.sectors.push(p.sector);
+                    sel.sectors.push((p.slot, p.sector));
                     append_text(
                         sub,
                         MF_STRING | checked,
@@ -644,7 +719,7 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
     }
 
     // Button / Onboard Profile Editor (P2)
-    let has_onboard = connected && snap.onboard.is_some();
+    let has_onboard = writable && snap.onboard.is_some();
     if has_onboard {
         append_text(menu, MF_STRING, ID_OPEN_EDITOR, "ボタン・プロファイル設定...");
     } else {
@@ -664,7 +739,8 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
                     .as_deref()
                     .map(|n| format!(" ({n})"))
                     .unwrap_or_default();
-                if let Some(issue) = p.read_status.issue() {
+                if !matches!(p.read_status, ProfileReadStatus::Ready | ProfileReadStatus::NotLoaded) {
+                    let issue = p.read_status.issue().unwrap_or_default();
                     append_text(sub, MF_STRING | MF_GRAYED, 0, &format!("スロット {} ({issue})", p.slot));
                 } else if is_active {
                     append_text(
@@ -675,7 +751,7 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
                     );
                 } else {
                     let idx = sel.slot_toggles.len();
-                    sel.slot_toggles.push((p.slot, !p.enabled));
+                    sel.slot_toggles.push((p.slot, p.sector, !p.enabled));
                     let checked = if p.enabled { MF_CHECKED } else { MF_UNCHECKED };
                     append_text(
                         sub,
@@ -693,7 +769,7 @@ fn show_context_menu(hwnd: HWND, snap: &MouseSnapshot, is_busy: bool, restore: &
     }
 
     // Simple RGB submenu (P2)
-    if let Some(profile) = active_user_profile(snap) {
+    if let Some(profile) = active_user_profile(snap).filter(|_| writable) {
         let cur_led = profile.leds.first().copied();
         let sub = unsafe { CreatePopupMenu() };
         for (i, (label, eff)) in RGB_PRESETS.iter().enumerate() {
@@ -785,7 +861,7 @@ fn hid_notice(event: HidppEvent) -> Option<HidNotice> {
 
 impl HidNotice {
     fn concerns_connection(&self, snap: &MouseSnapshot) -> bool {
-        let connected = snap.status == ConnectionStatus::Connected;
+        let connected = snap.status == ConnectionStatus::Connected && snap.device_target().is_some();
         match self {
             Self::TransportGone(path) => !connected || *path == snap.transport_path,
             Self::Receiver { path, index, .. } => {
@@ -822,12 +898,12 @@ struct Recovery {
     scope: Option<DpiScope>,
     edit_target: Option<u16>,
     previous_match: bool,
-    refresh_profiles: bool,
+    refresh_after: Option<ProfileRead>,
 }
 
 impl Recovery {
     fn new(started: Instant, scope: Option<DpiScope>, edit_target: Option<u16>) -> Self {
-        Self { started, attempt: 0, scope, edit_target, previous_match: false, refresh_profiles: false }
+        Self { started, attempt: 0, scope, edit_target, previous_match: false, refresh_after: None }
     }
 
     fn delays(&self) -> &'static [u64] {
@@ -893,7 +969,7 @@ fn check_recovery(
             Err(format!("DPI の安定を確認できませんでした (期待: {target}, 実際: {current})"))
         }
         RecoveryDecision::Apply => {
-            let updated = match mgr.set_scoped_dpi(target, Some(&scope)) {
+            let updated = match mgr.set_scoped_dpi(target, &scope) {
                 Ok(snap) => snap,
                 Err(e) => {
                     publish_snapshot(hwnd, snapshot, mgr.scan_and_read());
@@ -915,17 +991,22 @@ fn spawn_worker(
     restore_status: Arc<Mutex<RestoreStatus>>,
     rx: Receiver<WorkerCmd>,
     tx: Sender<WorkerCmd>,
+    signals: WorkerSignals,
 ) -> JoinHandle<()> {
     let hwnd_raw = hwnd as usize;
     let notices = Arc::new(Mutex::new(HashMap::new()));
     let sink_notices = notices.clone();
+    let sink_signals = signals.clone();
     let sink: EventSink = Arc::new(move |event| {
+        if sink_signals.stop.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(event) = hid_notice(event) {
             if let Ok(mut pending) = sink_notices.lock() {
                 let schedule = pending.is_empty();
                 pending.insert(event, Instant::now());
                 if schedule && unsafe { PostMessageW(hwnd_raw as HWND, WM_HID_EVENT, 0, 0) } == 0 {
-                    let _ = tx.send(WorkerCmd::Rescan(ScanReason::Hid, Instant::now()));
+                    sink_signals.queue_scan(&tx, ScanReason::Hid, Instant::now());
                 }
             }
         }
@@ -934,46 +1015,68 @@ fn spawn_worker(
     std::thread::Builder::new()
         .name("gpro-worker".into())
         .spawn(move || {
-            let mut mgr = MouseManager::new_with_notifications(sink);
+            let mut mgr = MouseManager::new_with_notifications(sink, signals.stop.clone());
             let mut recovery: Option<Recovery> = None;
-            let mut startup = Some(WorkerCmd::Rescan(ScanReason::Startup, Instant::now()));
-            let mut last_user_dpi_change = None;
-            loop {
-                let cmd = if let Some(cmd) = startup.take() {
-                    Some(cmd)
-                } else if let Some(state) = recovery.as_ref() {
-                    let remaining = state.remaining();
-                    if remaining.is_zero() {
-                        None
-                    } else {
-                        match rx.recv_timeout(remaining) {
-                            Ok(cmd) => Some(cmd),
-                            Err(RecvTimeoutError::Timeout) => None,
-                            Err(RecvTimeoutError::Disconnected) => break,
-                        }
-                    }
+            if let Ok(mut scan) = signals.scan.lock() {
+                let startup = ScanRequest::new(ScanReason::Startup, Instant::now());
+                if let Some(request) = scan.as_mut() {
+                    request.merge(startup);
                 } else {
-                    match rx.recv() {
-                        Ok(cmd) => Some(cmd),
-                        Err(_) => break,
-                    }
+                    *scan = Some(startup);
+                }
+            }
+            let mut last_user_dpi_change = None;
+            let mut received = None;
+            while !signals.stop.load(Ordering::Acquire) {
+                // Drain queued user operations before servicing the shared scan request.
+                let cmd = match received.take().map(Ok).unwrap_or_else(|| rx.try_recv()) {
+                    Ok(WorkerCmd::Wake) => continue,
+                    Ok(cmd) => Some(cmd),
+                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => None,
                 };
+                let mut scan = None;
+                if cmd.is_none() && !recovery.as_ref().is_some_and(|state| state.remaining().is_zero()) {
+                    scan = signals.scan.lock().ok().and_then(|mut pending| pending.take());
+                    if scan.is_none() {
+                        received = if let Some(state) = recovery.as_ref() {
+                            match rx.recv_timeout(state.remaining()) {
+                                Ok(cmd) => Some(cmd),
+                                Err(RecvTimeoutError::Timeout) => None,
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        } else {
+                            match rx.recv() {
+                                Ok(cmd) => Some(cmd),
+                                Err(_) => break,
+                            }
+                        };
+                        continue;
+                    }
+                }
+                if signals.stop.load(Ordering::Acquire) {
+                    if let Some(WorkerCmd::Cli(_, reply)) = cmd {
+                        cli::reply(reply, false);
+                    }
+                    break;
+                }
 
                 busy.store(true, Ordering::SeqCst);
-                let Some(cmd) = cmd else {
+                if cmd.is_none() && scan.is_none() {
                     let state = recovery.as_mut().expect("recovery timer");
                     let result = check_recovery(&mut mgr, state, hwnd_raw, &snapshot);
                     if result.is_err() {
                         state.previous_match = false;
                     }
-                    let refresh_profiles = state.refresh_profiles;
+                    let refresh_after = state.refresh_after;
                     let next = next_check(state.delays(), state.attempt, state.started.elapsed());
                     match (result, next) {
                         (Ok(true), _) => {
                             recovery = None;
                             set_restore_status(&restore_status, RestoreStatus::Idle);
-                            if refresh_profiles {
-                                publish_snapshot(hwnd_raw, &snapshot, mgr.scan_and_read());
+                            if let Some(read) = refresh_after {
+                                mgr.invalidate_connection();
+                                publish_snapshot(hwnd_raw, &snapshot, mgr.scan(read));
                             }
                         }
                         (_, Some(attempt)) => state.attempt = attempt,
@@ -981,101 +1084,140 @@ fn spawn_worker(
                             recovery = None;
                             set_restore_status(&restore_status, RestoreStatus::Failed);
                             let reason = result.err().unwrap_or_else(|| "制限時間内に DPI が安定しませんでした".into());
+                            if let Some(read) = refresh_after {
+                                mgr.invalidate_connection();
+                                publish_snapshot(hwnd_raw, &snapshot, mgr.scan(read));
+                            }
                             post_feedback(hwnd_raw, &pending_feedback, false, format!("DPI 自動復元失敗: {reason}"));
                         }
                     }
                     busy.store(false, Ordering::SeqCst);
                     continue;
-                };
-                if matches!(cmd, WorkerCmd::Shutdown) {
-                    mgr.clear_transports();
-                    break;
                 }
-                if matches!(cmd, WorkerCmd::SetDpi(_) | WorkerCmd::SaveDpiOnboard { .. } | WorkerCmd::SetProfile(_)
-                    | WorkerCmd::SetOnboardMode(_)
-                    | WorkerCmd::Cli(cli::Setting::Dpi { .. }, _))
-                {
-                    recovery = None;
-                    set_restore_status(&restore_status, RestoreStatus::Idle);
-                }
-                match cmd {
-                    WorkerCmd::Rescan(mut reason, mut occurred) => {
-                        if matches!(reason, ScanReason::Resume | ScanReason::Usb) {
-                            mgr.recheck_receiver_notifications();
-                        }
-                        let before = snapshot.lock().map(|s| s.clone()).unwrap_or_default();
-                        if reason == ScanReason::Resume
-                            && last_user_dpi_change.is_none_or(|change| occurred > change)
-                            && before.status != ConnectionStatus::Disconnected
-                        {
-                            // Try the cached target first. The receiver and profile reads can
-                            // become ready at different times after Windows resumes.
-                            let mut state = Recovery::new(occurred, None, None);
-                            state.refresh_profiles = true;
-                            recovery = Some(state);
-                            set_restore_status(&restore_status, RestoreStatus::Checking);
-                            busy.store(false, Ordering::SeqCst);
-                            continue;
-                        }
-                        let batch = if reason == ScanReason::Hid {
-                            notices.lock().map(|mut pending| std::mem::take(&mut *pending)).unwrap_or_default()
-                        } else {
-                            HashMap::new()
-                        };
-                        if let Some(latest) = batch.iter()
-                            .filter(|(notice, _)| notice.concerns_connection(&before))
-                            .map(|(_, time)| *time)
-                            .max()
-                        {
+                if let Some(request) = scan {
+                    let ScanRequest { mut reason, mut occurred, manual, usb, hid } = request;
+                    let before = snapshot.lock().map(|s| s.clone()).unwrap_or_default();
+                    let batch = if hid {
+                        notices.lock().map(|mut pending| std::mem::take(&mut *pending)).unwrap_or_default()
+                    } else {
+                        HashMap::new()
+                    };
+                    let connection_notice = batch.iter()
+                        .filter(|(notice, _)| notice.concerns_connection(&before))
+                        .map(|(_, time)| *time)
+                        .max();
+                    if let Some(latest) = connection_notice {
+                        if matches!(reason, ScanReason::Hid | ScanReason::Manual) {
                             reason = ScanReason::Receiver;
                             occurred = latest;
                         }
-                        let full_scan = reason != ScanReason::Hid
-                            || (before.status != ConnectionStatus::Connected && !batch.is_empty())
-                            || batch.keys().any(|notice| {
-                                notice.is_feature(&before, &[feature::ONBOARD_PROFILES, feature::REPORT_RATE, feature::EXTENDED_REPORT_RATE])
-                            });
-                        let snap = if full_scan {
-                            Some(mgr.scan_and_read())
-                        } else if batch.keys().any(|notice| {
-                            notice.is_feature(&before, &[feature::ADJUSTABLE_DPI, feature::EXTENDED_DPI])
-                        }) {
-                            mgr.read_live_dpi().ok().map(|(snap, _)| snap)
-                        } else {
-                            None
-                        };
-                        if let Some(snap) = snap {
-                            let reconnected = batch.iter().any(|(notice, time)| {
-                                last_user_dpi_change.is_none_or(|change| *time > change)
-                                    && notice.is_reconnect(&before, &snap)
-                            });
-                            let scope = DpiScope::from_snapshot(&snap);
-                            if recovery.is_none() && DpiScope::from_snapshot(&before) != scope {
-                                set_restore_status(&restore_status, RestoreStatus::Idle);
+                    }
+                    let topology = usb || matches!(reason, ScanReason::Resume | ScanReason::Receiver);
+                    if matches!(reason, ScanReason::Resume | ScanReason::Usb) {
+                        mgr.recheck_receiver_notifications();
+                    }
+                    let onboard_notice = batch.keys().any(|notice| notice.is_feature(&before, &[feature::ONBOARD_PROFILES]));
+                    let rate_notice = batch.keys().any(|notice| notice.is_feature(
+                        &before, &[feature::REPORT_RATE, feature::EXTENDED_REPORT_RATE]));
+                    let dpi_notice = batch.keys().any(|notice| notice.is_feature(
+                        &before, &[feature::ADJUSTABLE_DPI, feature::EXTENDED_DPI]));
+                    let read = if manual {
+                        ProfileRead::Full
+                    } else if onboard_notice {
+                        ProfileRead::Directory
+                    } else {
+                        ProfileRead::Live
+                    };
+                    if reason == ScanReason::Resume && !manual && !usb && connection_notice.is_none()
+                        && last_user_dpi_change.is_none_or(|change| occurred > change)
+                        && before.write_target().is_some()
+                    {
+                        // Resume can initially expose the receiver before the mouse is ready.
+                        mgr.prepare_resume();
+                        let mut state = Recovery::new(occurred, None, None);
+                        state.refresh_after = Some(read);
+                        recovery = Some(state);
+                        set_restore_status(&restore_status, RestoreStatus::Checking);
+                        busy.store(false, Ordering::SeqCst);
+                        continue;
+                    }
+                    if topology || connection_notice.is_some() {
+                        mgr.invalidate_connection();
+                    }
+                    let snap = if topology || connection_notice.is_some() || reason == ScanReason::Startup
+                        || before.status != ConnectionStatus::Connected
+                    {
+                        Some(mgr.scan(read))
+                    } else if manual || onboard_notice || rate_notice {
+                        Some(mgr.resync(read))
+                    } else if dpi_notice {
+                        Some(mgr.read_live_dpi().map(|(snap, _)| snap).unwrap_or_else(|_| mgr.scan(read)))
+                    } else {
+                        None
+                    };
+                    if let Some(snap) = snap {
+                        let reconnected = batch.iter().any(|(notice, time)| {
+                            last_user_dpi_change.is_none_or(|change| *time > change)
+                                && notice.is_reconnect(&before, &snap)
+                        });
+                        let scope = snap.write_target().and_then(|_| DpiScope::from_snapshot(&snap));
+                        if recovery.is_none() && DpiScope::from_snapshot(&before) != scope {
+                            set_restore_status(&restore_status, RestoreStatus::Idle);
+                        }
+                        let new_target = scope.as_ref().is_some_and(|scope| {
+                            recovery.as_ref().and_then(|state| state.scope.as_ref())
+                                .is_some_and(|old| old != scope)
+                        });
+                        if last_user_dpi_change.is_none_or(|change| occurred > change)
+                            && (snap.status != ConnectionStatus::Disconnected || before.status == ConnectionStatus::Connected)
+                            && (snap.status != ConnectionStatus::Connected || scope.is_some())
+                            && should_restore(reason, &before, &snap, reconnected)
+                            && (recovery.is_none() || reason == ScanReason::Resume || new_target)
+                        {
+                            recovery = Some(Recovery::new(Instant::now(), scope, None));
+                            set_restore_status(&restore_status, RestoreStatus::Checking);
+                        }
+                        publish_snapshot(hwnd_raw, &snapshot, snap);
+                    }
+                    busy.store(false, Ordering::SeqCst);
+                    continue;
+                }
+                let cmd = cmd.expect("user operation");
+                if matches!(cmd, WorkerCmd::SetDpi(..) | WorkerCmd::SaveDpiOnboard { .. } | WorkerCmd::SetProfile(..)
+                    | WorkerCmd::SetOnboardMode(..) | WorkerCmd::Cli(cli::Setting::Dpi { .. }, _))
+                {
+                    if recovery.take().is_some_and(|state| state.refresh_after.is_some()) {
+                        mgr.invalidate_connection();
+                    }
+                    set_restore_status(&restore_status, RestoreStatus::Idle);
+                }
+                match cmd {
+                    WorkerCmd::OpenEditor(target) => {
+                        match mgr.read_editor(&target) {
+                            Ok(snap) => {
+                                publish_snapshot(hwnd_raw, &snapshot, snap.clone());
+                                if let Ok(mut editor) = signals.editor.lock() {
+                                    *editor = Some(snap);
+                                }
+                                unsafe { PostMessageW(hwnd_raw as HWND, WM_EDITOR_READY, 0, 0) };
                             }
-                            let new_target = scope.as_ref().is_some_and(|scope| {
-                                recovery.as_ref().and_then(|state| state.scope.as_ref())
-                                    .is_some_and(|old| old != scope)
-                            });
-                            if last_user_dpi_change.is_none_or(|change| occurred > change)
-                                && (snap.status != ConnectionStatus::Disconnected || before.status == ConnectionStatus::Connected)
-                                && should_restore(reason, &before, &snap, reconnected)
-                                && (recovery.is_none() || reason == ScanReason::Resume || new_target)
-                            {
-                                recovery = Some(Recovery::new(Instant::now(), scope, None));
-                                set_restore_status(&restore_status, RestoreStatus::Checking);
-                            }
-                            publish_snapshot(hwnd_raw, &snapshot, snap);
+                            Err(error) => post_feedback(hwnd_raw, &pending_feedback, false, operation_error("編集画面の読み込み", &error)),
                         }
                     }
                     WorkerCmd::Cli(setting, reply) => {
                         publish_snapshot(hwnd_raw, &snapshot, mgr.scan_and_read());
+                        if signals.stop.load(Ordering::Acquire) {
+                            cli::reply(reply, false);
+                            continue;
+                        }
                         let result = match setting {
-                            cli::Setting::Dpi { dpi, persistent } => mgr.set_user_dpi(dpi, persistent),
-                            cli::Setting::Rate(hz) => mgr.set_report_rate(hz),
+                            cli::Setting::Dpi { dpi, persistent } => mgr.set_user_dpi(dpi, persistent, None),
+                            cli::Setting::Rate(hz) => mgr.set_report_rate(hz, None),
                         };
                         let ok = result.is_ok();
-                        if ok && matches!(setting, cli::Setting::Dpi { .. }) {
+                        if matches!(setting, cli::Setting::Dpi { .. })
+                            && (ok || matches!(&result, Err(crate::hidpp::Error::Partial { .. })))
+                        {
                             last_user_dpi_change = Some(Instant::now());
                         }
                         match result {
@@ -1087,8 +1229,8 @@ fn spawn_worker(
                         }
                         cli::reply(reply, ok);
                     }
-                    WorkerCmd::SaveDpiOnboard { scope, dpi, change } => {
-                        let res = mgr.save_current_dpi_to_onboard(&scope, dpi, &change);
+                    WorkerCmd::SaveDpiOnboard { target, scope, dpi, change } => {
+                        let res = mgr.save_current_dpi_to_onboard(&target, &scope, dpi, &change);
                         match res {
                             Ok(snap) => {
                                 last_user_dpi_change = Some(Instant::now());
@@ -1112,8 +1254,8 @@ fn spawn_worker(
                             }
                         }
                     }
-                    WorkerCmd::SetDpi(dpi) => {
-                        let res = mgr.set_user_dpi(dpi, true);
+                    WorkerCmd::SetDpi(target, dpi) => {
+                        let res = mgr.set_user_dpi(dpi, true, Some(&target));
                         match res {
                             Ok(snap) => {
                                 last_user_dpi_change = Some(Instant::now());
@@ -1126,19 +1268,22 @@ fn spawn_worker(
                                 );
                             }
                             Err(e) => {
+                                if matches!(e, crate::hidpp::Error::Partial { .. }) {
+                                    last_user_dpi_change = Some(Instant::now());
+                                }
                                 let snap = mgr.scan_and_read();
                                 publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
                                     &pending_feedback,
                                     false,
-                                    format!("DPI変更に失敗しました: {e}"),
+                                    operation_error("DPI変更", &e),
                                 );
                             }
                         }
                     }
-                    WorkerCmd::SetReportRate(hz) => {
-                        let res = mgr.set_report_rate(hz);
+                    WorkerCmd::SetReportRate(target, hz) => {
+                        let res = mgr.set_report_rate(hz, Some(&target));
                         match res {
                             Ok(snap) => {
                                 publish_snapshot(hwnd_raw, &snapshot, snap);
@@ -1150,7 +1295,7 @@ fn spawn_worker(
                                 );
                             }
                             Err(e) => {
-                                let snap = mgr.scan_and_read();
+                                let snap = mgr.scan(ProfileRead::Directory);
                                 publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
@@ -1161,8 +1306,8 @@ fn spawn_worker(
                             }
                         }
                     }
-                    WorkerCmd::SetProfile(sector) => {
-                        let res = mgr.set_active_profile(sector);
+                    WorkerCmd::SetProfile(target, slot, sector) => {
+                        let res = mgr.set_active_profile(&target, slot, sector);
                         match res {
                             Ok(snap) => {
                                 last_user_dpi_change = Some(Instant::now());
@@ -1181,7 +1326,7 @@ fn spawn_worker(
                                 );
                             }
                             Err(e) => {
-                                let snap = mgr.scan_and_read();
+                                let snap = mgr.scan(ProfileRead::Directory);
                                 publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
@@ -1192,8 +1337,8 @@ fn spawn_worker(
                             }
                         }
                     }
-                    WorkerCmd::SetOnboardMode(host_mode) => {
-                        let res = mgr.set_onboard_mode(host_mode);
+                    WorkerCmd::SetOnboardMode(target) => {
+                        let res = mgr.set_onboard_mode(&target, false);
                         match res {
                             Ok(snap) => {
                                 last_user_dpi_change = Some(Instant::now());
@@ -1206,7 +1351,7 @@ fn spawn_worker(
                                 );
                             }
                             Err(e) => {
-                                let snap = mgr.scan_and_read();
+                                let snap = mgr.scan(ProfileRead::Directory);
                                 publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
@@ -1217,8 +1362,8 @@ fn spawn_worker(
                             }
                         }
                     }
-                    WorkerCmd::SetSlotEnabled(slot, enabled) => {
-                        let res = mgr.set_slot_enabled(slot, enabled);
+                    WorkerCmd::SetSlotEnabled(target, slot, sector, enabled) => {
+                        let res = mgr.set_slot_enabled(&target, slot, sector, enabled);
                         match res {
                             Ok(snap) => {
                                 publish_snapshot(hwnd_raw, &snapshot, snap);
@@ -1231,7 +1376,7 @@ fn spawn_worker(
                                 );
                             }
                             Err(e) => {
-                                let snap = mgr.scan_and_read();
+                                let snap = mgr.scan(ProfileRead::Directory);
                                 publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
@@ -1242,9 +1387,9 @@ fn spawn_worker(
                             }
                         }
                     }
-                    WorkerCmd::SaveProfile(edit) => {
+                    WorkerCmd::SaveProfile(target, revision, edit) => {
                         let slot = edit.slot;
-                        match mgr.save_profile_edit(edit) {
+                        match mgr.save_profile_edit(&target, revision, edit) {
                             Ok((snap, outcome, preserve)) => {
                                 if outcome.reload_attempted {
                                     last_user_dpi_change = Some(Instant::now());
@@ -1277,14 +1422,14 @@ fn spawn_worker(
                                 }
                             }
                             Err(e) => {
-                                publish_snapshot(hwnd_raw, &snapshot, mgr.scan_and_read());
+                                publish_snapshot(hwnd_raw, &snapshot, mgr.scan(ProfileRead::Directory));
                                 post_feedback(hwnd_raw, &pending_feedback, false, operation_error("プロファイル保存", &e));
                             }
                         }
                     }
-                    WorkerCmd::SetRgb(effect) => {
+                    WorkerCmd::SetRgb(target, effect) => {
                         let label = effect.label();
-                        let res = mgr.set_simple_rgb(effect);
+                        let res = mgr.set_simple_rgb(&target, effect);
                         match res {
                             Ok(snap) => {
                                 publish_snapshot(hwnd_raw, &snapshot, snap);
@@ -1296,7 +1441,7 @@ fn spawn_worker(
                                 );
                             }
                             Err(e) => {
-                                let snap = mgr.scan_and_read();
+                                let snap = mgr.scan(ProfileRead::Directory);
                                 publish_snapshot(hwnd_raw, &snapshot, snap);
                                 post_feedback(
                                     hwnd_raw,
@@ -1307,54 +1452,60 @@ fn spawn_worker(
                             }
                         }
                     }
-                    WorkerCmd::Shutdown => unreachable!(),
+                    WorkerCmd::Wake => unreachable!(),
                 }
                 busy.store(false, Ordering::SeqCst);
             }
+            for pending in rx.try_iter() {
+                if let WorkerCmd::Cli(_, reply) = pending {
+                    cli::reply(reply, false);
+                }
+            }
+            mgr.clear_transports();
+            unsafe { PostMessageW(hwnd_raw as HWND, WM_WORKER_STOPPED, 0, 0) };
         })
         .expect("worker thread spawn failed")
 }
 
 fn handle_command(hwnd: HWND, cmd_id: usize) {
+    if with_ctx(|ctx| ctx.signals.stop.load(Ordering::Acquire)).unwrap_or(true) {
+        return;
+    }
     match cmd_id {
-        ID_REFRESH => {
-            with_ctx(|ctx| {
-                let _ = ctx
-                    .cmd_tx
-                    .send(WorkerCmd::Rescan(ScanReason::Manual, Instant::now()));
-            });
-        }
+        ID_REFRESH => queue_scan(ScanReason::Manual, Instant::now()),
         ID_SAVE_DPI_ONBOARD => {
             let request = with_ctx(|ctx| {
                 let snap = ctx.snapshot.lock().ok()?;
+                let target = ctx.selections.target.clone()?;
+                if snap.write_target()?.device != target.device {
+                    return None;
+                }
                 let profile = active_user_profile(&snap)?;
                 let dpi = snap.dpi.as_ref()?.current;
                 let scope = DpiScope::from_snapshot(&snap)?;
                 let change = DefaultDpiChange::new(profile.dpi_levels, profile.default_dpi_index, dpi).ok()?;
-                Some((ctx.cmd_tx.clone(), scope, dpi, change))
+                Some((ctx.cmd_tx.clone(), target, scope, dpi, change))
             }).flatten();
-            if let Some((tx, scope, dpi, change)) = request {
+            if let Some((tx, target, scope, dpi, change)) = request {
                 if confirm_default_dpi_change(hwnd, dpi, &change) {
-                    let _ = tx.send(WorkerCmd::SaveDpiOnboard { scope, dpi, change });
+                    let _ = tx.send(WorkerCmd::SaveDpiOnboard { target, scope, dpi, change });
                 }
             }
         }
         ID_MODE_ONBOARD => {
             with_ctx(|ctx| {
-                let _ = ctx.cmd_tx.send(WorkerCmd::SetOnboardMode(false));
+                if let Some(target) = ctx.selections.target.clone() {
+                    let _ = ctx.cmd_tx.send(WorkerCmd::SetOnboardMode(target));
+                }
             });
         }
         ID_OPEN_EDITOR => {
-            let params = with_ctx(|ctx| {
-                let snap = ctx.snapshot.lock().map(|s| s.clone()).unwrap_or_default();
-                let ob = snap.onboard?;
-                let supported = snap.dpi.map(|d| d.supported).unwrap_or_default();
-                Some((ob, supported, ctx.cmd_tx.clone()))
-            }).flatten();
-            if let Some((ob, supported, tx)) = params {
-                editor_ui::open_editor(&ob, supported, None, Box::new(move |edit| {
-                    let _ = tx.send(WorkerCmd::SaveProfile(edit));
-                }));
+            if !editor_ui::focus_existing() {
+                with_ctx(|ctx| {
+                    if let Some(target) = ctx.selections.target.as_ref() {
+                        let _ = ctx.cmd_tx.send(WorkerCmd::OpenEditor(target.device.clone()));
+                    }
+                });
             }
         }
         ID_AUTOSTART => {
@@ -1377,38 +1528,36 @@ fn handle_command(hwnd: HWND, cmd_id: usize) {
                 }
             }
         }
-        ID_QUIT => {
-            unsafe { DestroyWindow(hwnd) };
-        }
+        ID_QUIT => request_shutdown(hwnd),
         id if (ID_DPI_BASE..ID_RATE_BASE).contains(&id) => {
             let idx = id - ID_DPI_BASE;
             with_ctx(|ctx| {
-                if let Some(&dpi) = ctx.selections.dpis.get(idx) {
-                    let _ = ctx.cmd_tx.send(WorkerCmd::SetDpi(dpi));
+                if let Some((target, &dpi)) = ctx.selections.target.clone().zip(ctx.selections.dpis.get(idx)) {
+                    let _ = ctx.cmd_tx.send(WorkerCmd::SetDpi(target, dpi));
                 }
             });
         }
         id if (ID_RATE_BASE..ID_PROFILE_BASE).contains(&id) => {
             let idx = id - ID_RATE_BASE;
             with_ctx(|ctx| {
-                if let Some(&hz) = ctx.selections.rates.get(idx) {
-                    let _ = ctx.cmd_tx.send(WorkerCmd::SetReportRate(hz));
+                if let Some((target, &hz)) = ctx.selections.target.clone().zip(ctx.selections.rates.get(idx)) {
+                    let _ = ctx.cmd_tx.send(WorkerCmd::SetReportRate(target, hz));
                 }
             });
         }
         id if (ID_PROFILE_BASE..ID_SLOT_TOGGLE_BASE).contains(&id) => {
             let idx = id - ID_PROFILE_BASE;
             with_ctx(|ctx| {
-                if let Some(&sector) = ctx.selections.sectors.get(idx) {
-                    let _ = ctx.cmd_tx.send(WorkerCmd::SetProfile(sector));
+                if let Some((target, &(slot, sector))) = ctx.selections.target.clone().zip(ctx.selections.sectors.get(idx)) {
+                    let _ = ctx.cmd_tx.send(WorkerCmd::SetProfile(target, slot, sector));
                 }
             });
         }
         id if (ID_SLOT_TOGGLE_BASE..ID_RGB_BASE).contains(&id) => {
             let idx = id - ID_SLOT_TOGGLE_BASE;
             with_ctx(|ctx| {
-                if let Some(&(slot, enable)) = ctx.selections.slot_toggles.get(idx) {
-                    let _ = ctx.cmd_tx.send(WorkerCmd::SetSlotEnabled(slot, enable));
+                if let Some((target, &(slot, sector, enabled))) = ctx.selections.target.clone().zip(ctx.selections.slot_toggles.get(idx)) {
+                    let _ = ctx.cmd_tx.send(WorkerCmd::SetSlotEnabled(target, slot, sector, enabled));
                 }
             });
         }
@@ -1416,7 +1565,9 @@ fn handle_command(hwnd: HWND, cmd_id: usize) {
             let idx = id - ID_RGB_BASE;
             if let Some((_, eff)) = RGB_PRESETS.get(idx) {
                 with_ctx(|ctx| {
-                    let _ = ctx.cmd_tx.send(WorkerCmd::SetRgb(*eff));
+                    if let Some(target) = ctx.selections.target.clone() {
+                        let _ = ctx.cmd_tx.send(WorkerCmd::SetRgb(target, *eff));
+                    }
                 });
             }
         }
@@ -1426,7 +1577,24 @@ fn handle_command(hwnd: HWND, cmd_id: usize) {
 
 fn queue_scan(reason: ScanReason, occurred: Instant) {
     with_ctx(|ctx| {
-        let _ = ctx.cmd_tx.send(WorkerCmd::Rescan(reason, occurred));
+        ctx.signals.queue_scan(&ctx.cmd_tx, reason, occurred);
+    });
+}
+
+fn request_shutdown(hwnd: HWND) {
+    with_ctx(|ctx| {
+        if ctx.signals.stop.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = ctx.cmd_tx.send(WorkerCmd::Wake);
+        let mut nid = make_nid(hwnd, ctx.hicon, "GProTray (終了中...)");
+        nid.uFlags = NIF_TIP | NIF_SHOWTIP;
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+            KillTimer(hwnd, TIMER_HID_RESCAN);
+            KillTimer(hwnd, TIMER_USB_RESCAN);
+            KillTimer(hwnd, TIMER_WAKE_RESCAN);
+        }
     });
 }
 
@@ -1437,19 +1605,22 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let taskbar_recreated = with_ctx(|ctx| {
-        (ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg)
-            .then(|| (ctx.hicon, ctx.snapshot.lock().map(|s| s.clone()).unwrap_or_default()))
-    })
-    .flatten();
-    if let Some((hicon, snap)) = taskbar_recreated {
-        add_or_update_tray(hwnd, hicon, true, &snap);
+        (ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg).then(|| {
+            let stopping = ctx.signals.stop.load(Ordering::Acquire);
+            let snap = ctx.snapshot.lock().map(|s| s.clone()).unwrap_or_default();
+            (ctx.hicon, snap, stopping)
+        })
+    }).flatten();
+    if let Some((hicon, snap, stopping)) = taskbar_recreated {
+        let tip = if stopping { "GProTray (終了中...)".into() } else { format_tooltip(&snap) };
+        register_tray(hwnd, hicon, &tip, true);
         return 0;
     }
 
     let cli_request = with_ctx(|ctx| {
         (ctx.cli_setting_msg != 0 && msg == ctx.cli_setting_msg).then(|| {
             match (u32::try_from(wparam), cli::Setting::decode(lparam as usize)) {
-                (Ok(thread_id), Some(setting)) if thread_id != 0 => {
+                (Ok(thread_id), Some(setting)) if thread_id != 0 && !ctx.signals.stop.load(Ordering::Acquire) => {
                     ctx.cmd_tx.send(WorkerCmd::Cli(setting, thread_id)).is_ok()
                 }
                 _ => false,
@@ -1461,10 +1632,30 @@ unsafe extern "system" fn wnd_proc(
     }
 
     match msg {
+        WM_CLOSE => {
+            request_shutdown(hwnd);
+            0
+        }
+        WM_WORKER_STOPPED => {
+            DestroyWindow(hwnd);
+            0
+        }
         WM_CREATE => 0,
         WM_TRAY_CALLBACK => {
             let ev = (lparam as u32) & 0xFFFF;
             if ev == WM_CONTEXTMENU || ev == NIN_SELECT {
+                if with_ctx(|ctx| ctx.signals.stop.load(Ordering::Acquire)).unwrap_or(true) {
+                    let menu = CreatePopupMenu();
+                    if !menu.is_null() {
+                        append_text(menu, MF_STRING | MF_GRAYED, 0, "GProTray (終了中...)");
+                        let mut point: POINT = std::mem::zeroed();
+                        GetCursorPos(&mut point);
+                        SetForegroundWindow(hwnd);
+                        TrackPopupMenuEx(menu, TPM_RIGHTBUTTON, point.x, point.y, hwnd, null());
+                        DestroyMenu(menu);
+                    }
+                    return 0;
+                }
                 let (snap, is_busy, restore) = with_ctx(|ctx| {
                     let s = ctx.snapshot.lock().map(|s| s.clone()).unwrap_or_default();
                     let b = ctx.busy.load(Ordering::SeqCst);
@@ -1476,9 +1667,7 @@ unsafe extern "system" fn wnd_proc(
                 with_ctx(|ctx| {
                     ctx.selections = sel;
                     if cmd_id == 0 && !is_busy && snap.status == ConnectionStatus::Sleeping {
-                        let _ = ctx
-                            .cmd_tx
-                            .send(WorkerCmd::Rescan(ScanReason::Manual, Instant::now()));
+                        ctx.signals.queue_scan(&ctx.cmd_tx, ScanReason::Hid, Instant::now());
                     }
                 });
                 if cmd_id > 0 {
@@ -1491,11 +1680,36 @@ unsafe extern "system" fn wnd_proc(
             handle_command(hwnd, wparam & 0xFFFF);
             0
         }
+        WM_EDITOR_READY => {
+            let request = with_ctx(|ctx| {
+                if ctx.signals.stop.load(Ordering::Acquire) {
+                    return None;
+                }
+                let snap = ctx.signals.editor.lock().ok()?.take()?;
+                Some((snap, ctx.cmd_tx.clone(), ctx.signals.stop.clone()))
+            }).flatten();
+            if let Some((snap, tx, stop)) = request {
+                if let Some((target, ob)) = snap.write_target().zip(snap.onboard.as_ref()) {
+                    let supported = snap.dpi.map(|d| d.supported).unwrap_or_default();
+                    editor_ui::open_editor(ob, supported, None, Box::new(move |edit, revision| {
+                        if !stop.load(Ordering::Acquire) {
+                            let _ = tx.send(WorkerCmd::SaveProfile(target.device.clone(), revision, edit));
+                        }
+                    }));
+                } else if let Some(hicon) = with_ctx(|ctx| ctx.hicon) {
+                    show_balloon(hwnd, hicon, "GProTray エラー", "オンボード情報を確認できません。状態を再読み込みしてください。", true);
+                }
+            }
+            0
+        }
         WM_STATE_UPDATED => {
             let update = with_ctx(|ctx| {
+                if ctx.signals.stop.load(Ordering::Acquire) {
+                    return None;
+                }
                 let snap = ctx.snapshot.lock().map(|s| s.clone()).unwrap_or_default();
-                (ctx.hicon, snap)
-            });
+                Some((ctx.hicon, snap))
+            }).flatten();
             if let Some((hicon, snap)) = update {
                 add_or_update_tray(hwnd, hicon, false, &snap);
             }
@@ -1566,11 +1780,9 @@ unsafe extern "system" fn wnd_proc(
             KillTimer(hwnd, TIMER_WAKE_RESCAN);
             if let Some(lock) = CTX.get() {
                 if let Ok(mut guard) = lock.lock() {
-                    if let Some(mut ctx) = guard.take() {
-                        let _ = ctx.cmd_tx.send(WorkerCmd::Shutdown);
-                        if let Some(jh) = ctx.worker.take() {
-                            let _ = jh.join();
-                        }
+                    if let Some(ctx) = guard.take() {
+                        ctx.signals.stop.store(true, Ordering::Release);
+                        let _ = ctx.cmd_tx.send(WorkerCmd::Wake);
                         if !ctx.hdev_notify.is_null() {
                             UnregisterDeviceNotification(ctx.hdev_notify);
                         }
@@ -1657,6 +1869,7 @@ pub fn run() -> i32 {
     let busy = Arc::new(AtomicBool::new(false));
     let restore_status = Arc::new(Mutex::new(RestoreStatus::Idle));
     let (cmd_tx, cmd_rx) = mpsc::channel();
+    let signals = WorkerSignals::default();
     let worker = spawn_worker(
         hwnd,
         snapshot.clone(),
@@ -1665,6 +1878,7 @@ pub fn run() -> i32 {
         restore_status.clone(),
         cmd_rx,
         cmd_tx.clone(),
+        signals.clone(),
     );
 
     let ctx = AppContext {
@@ -1680,8 +1894,8 @@ pub fn run() -> i32 {
         pending_feedback,
         busy,
         restore_status,
-        cmd_tx,
-        worker: Some(worker),
+        cmd_tx: cmd_tx.clone(),
+        signals: signals.clone(),
     };
     let _ = CTX.set(Mutex::new(Some(ctx)));
 
@@ -1703,6 +1917,9 @@ pub fn run() -> i32 {
         }
     }
 
+    signals.stop.store(true, Ordering::Release);
+    let _ = cmd_tx.send(WorkerCmd::Wake);
+    let _ = worker.join();
     0
 }
 
@@ -1712,11 +1929,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rescan_requests_keep_one_wake_and_preserve_stronger_reasons() {
+        let signals = WorkerSignals::default();
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        signals.queue_scan(&tx, ScanReason::Hid, start);
+        signals.queue_scan(&tx, ScanReason::Usb, start + Duration::from_secs(1));
+        signals.queue_scan(&tx, ScanReason::Manual, start + Duration::from_secs(2));
+        signals.queue_scan(&tx, ScanReason::Resume, start + Duration::from_secs(3));
+        signals.queue_scan(&tx, ScanReason::Hid, start + Duration::from_secs(4));
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Wake)));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+        let merged = signals.scan.lock().unwrap().take().unwrap();
+        assert_eq!(merged.reason, ScanReason::Resume);
+        assert_eq!(merged.occurred, start + Duration::from_secs(3));
+        assert!(merged.manual && merged.usb && merged.hid);
+
+        signals.queue_scan(&tx, ScanReason::Hid, start + Duration::from_secs(5));
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Wake)));
+        signals.stop.store(true, Ordering::Release);
+        signals.queue_scan(&tx, ScanReason::Resume, start + Duration::from_secs(6));
+        assert_eq!(signals.scan.lock().unwrap().unwrap().reason, ScanReason::Hid);
+    }
+
+    #[test]
     fn only_a_link_up_for_the_selected_mouse_can_signal_reconnection() {
         let selected = MouseSnapshot {
             status: ConnectionStatus::Connected,
             transport_path: "receiver".into(),
             device_index: 2,
+            unit_id: Some("12345678".into()),
+            model_ids: vec![0x4079],
+            discovery_complete: true,
             ..Default::default()
         };
         let notice = |slot, flags| hid_notice(HidppEvent::Notification {

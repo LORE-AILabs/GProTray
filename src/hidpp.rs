@@ -4,15 +4,16 @@
 //! or other tools are ignored without interference, and unsolicited notifications
 //! (`SW_ID = 0` or HID++ 1.0 sub-ID < `0x80`) are forwarded to the event loop.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::win_hid::{HidHandle, HidInterfaceInfo, WinEvent};
+use crate::win_hid::{HidHandle, HidInterfaceInfo, ReportWriter, WinEvent};
 
 pub const HIDPP_USAGE_PAGE: u16 = 0xFF00;
 pub const HIDPP_SHORT_USAGE: u16 = 0x0001;
@@ -36,6 +37,7 @@ pub enum Error {
     Io(io::Error),
     Timeout,
     Disconnected,
+    ReadInterrupted,
     Hidpp20(u8, &'static str),
     Hidpp10(u8),
     Unsupported(u16),
@@ -48,6 +50,7 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "HID I/Oエラー: {e}"),
             Error::Timeout => write!(f, "デバイスからの応答がタイムアウトしました"),
+            Error::ReadInterrupted => write!(f, "読取を中断しました (終了要求または読取上限)"),
             Error::Disconnected => write!(f, "デバイスが切断されました"),
             Error::Hidpp20(code, name) => write!(f, "HID++ 2.0エラー: {name} ({code:#04x})"),
             Error::Hidpp10(code) => write!(f, "HID++ 1.0エラー ({code:#04x})"),
@@ -100,7 +103,7 @@ pub type EventSink = Arc<dyn Fn(HidppEvent) + Send + Sync>;
 
 #[derive(Clone, Copy)]
 enum ReplyPayload {
-    Hidpp20,
+    Hidpp20(usize),
     Long,
     Register,
 }
@@ -169,25 +172,29 @@ impl SharedState {
         let Some(ExpectedReply { key: [dev, b2, b3], payload, echo }) = slot.expected else {
             return false;
         };
-        if r.len() < 6 || (r[0] != REPORT_SHORT && r[0] != REPORT_LONG) || r[1] != dev {
+        let Some(data) = report_payload(r) else { return false };
+        if r[1] != dev {
             return false;
         }
         let outcome = if r[2] == b2 && r[3] == b3 {
-            let report_len = if r[0] == REPORT_LONG { LONG_LEN } else { SHORT_LEN };
-            let data = &r[4..r.len().min(report_len)];
             if echo.is_some_and(|(offset, value)| data.get(offset) != Some(&value))
-                || matches!(payload, ReplyPayload::Long) && data.len() != PAYLOAD_LEN
+                || matches!(payload, ReplyPayload::Long) && echo.is_some() && r[0] != REPORT_LONG
             {
                 return false;
             }
-            let mut data = data.to_vec();
-            if matches!(payload, ReplyPayload::Hidpp20) {
-                data.resize(PAYLOAD_LEN, 0);
+            let min_len = match payload {
+                ReplyPayload::Hidpp20(n) => n,
+                ReplyPayload::Long => PAYLOAD_LEN,
+                ReplyPayload::Register => 3,
+            };
+            if data.len() < min_len {
+                Err(Error::Other(format!("HID応答長が不足しています ({}/{min_len})", data.len())))
+            } else {
+                Ok(data.to_vec())
             }
-            Ok(data)
-        } else if r[2] == 0xFF && r[3] == b2 && r[4] == b3 {
+        } else if data.len() >= 2 && r[2] == 0xFF && r[3] == b2 && r[4] == b3 {
             Err(Error::Hidpp20(r[5], hidpp20_error_name(r[5])))
-        } else if r[2] == 0x8F && r[3] == b2 && r[4] == b3 {
+        } else if data.len() >= 2 && r[2] == 0x8F && r[3] == b2 && r[4] == b3 {
             Err(Error::Hidpp10(r[5]))
         } else {
             return false;
@@ -210,9 +217,19 @@ impl SharedState {
     }
 }
 
+fn report_payload(report: &[u8]) -> Option<&[u8]> {
+    let len = match report.first()? {
+        &REPORT_SHORT => SHORT_LEN,
+        &REPORT_LONG => LONG_LEN,
+        _ => return None,
+    };
+    // Windows may pad a short report to the collection's input buffer size.
+    report.get(4..len)
+}
+
 /// Unsolicited notifications: HID++ 1.0 sub-ID < 0x80 (short), or HID++ 2.0 event (`sw_id == 0`, long).
 pub fn is_unsolicited_notification(r: &[u8]) -> bool {
-    if r.len() < 4 || r[2] >= 0x80 {
+    if report_payload(r).is_none() || r[2] >= 0x80 {
         return false;
     }
     match r[0] {
@@ -234,13 +251,14 @@ fn spawn_reader(
     std::thread::Builder::new()
         .name("gpro-hid-rx".into())
         .spawn(move || {
+            let mut buffer = vec![0; in_len];
             while shared.alive.load(Ordering::SeqCst) {
-                match reader.read_report_cancellable(in_len, io_event.raw(), stop_event.raw()) {
+                match reader.read_report_cancellable(&mut buffer, io_event.raw(), stop_event.raw()) {
                     Ok(Some(report)) => {
-                        if !shared.deliver(&report) && is_unsolicited_notification(&report) {
+                        if !shared.deliver(report) && is_unsolicited_notification(report) {
                             events(HidppEvent::Notification {
                                 path: transport_path.clone(),
-                                report,
+                                report: report.to_vec(),
                             });
                         }
                     }
@@ -272,13 +290,48 @@ impl CollectionLayout {
     }
 }
 
+const MAX_READ_REQUESTS: usize = 1024;
+
+pub struct ReadBudget {
+    deadline: Instant,
+    stop: Arc<AtomicBool>,
+    requests: AtomicUsize,
+}
+
+impl ReadBudget {
+    pub fn new(duration: Duration, stop: &Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            deadline: Instant::now() + duration,
+            stop: stop.clone(),
+            requests: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn time_left(&self) -> Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if self.stop.load(Ordering::Acquire) || left.is_zero() {
+            return Err(Error::ReadInterrupted);
+        }
+        Ok(left)
+    }
+
+    fn start_request(&self) -> Result<()> {
+        self.time_left()?;
+        if self.requests.fetch_add(1, Ordering::Relaxed) >= MAX_READ_REQUESTS {
+            return Err(Error::ReadInterrupted);
+        }
+        Ok(())
+    }
+}
+
 pub struct Transport {
     long_tx: HidHandle,
     collections: CollectionLayout,
     long_out_len: usize,
     short_tx: Option<HidHandle>,
     short_out_len: usize,
-    req_lock: Mutex<()>,
+    writer: Mutex<ReportWriter>,
+    read_budget: RefCell<Option<Arc<ReadBudget>>>,
     shared: Arc<SharedState>,
     stop_event: Arc<WinEvent>,
     threads: Vec<JoinHandle<()>>,
@@ -299,6 +352,9 @@ impl Transport {
 
         let long_tx = HidHandle::open_overlapped(&long_info.path_utf16)?;
         let long_rx = HidHandle::open_overlapped(&long_info.path_utf16)?;
+        let writer = ReportWriter::new((long_info.out_len as usize).max(
+            short_info.map_or(LONG_LEN, |info| info.out_len as usize).max(LONG_LEN),
+        ))?;
         let mut threads = Vec::new();
         threads.push(spawn_reader(
             long_rx,
@@ -340,7 +396,8 @@ impl Transport {
             long_out_len: (long_info.out_len as usize).max(LONG_LEN),
             short_tx,
             short_out_len,
-            req_lock: Mutex::new(()),
+            writer: Mutex::new(writer),
+            read_budget: RefCell::new(None),
             shared,
             stop_event,
             threads,
@@ -376,10 +433,14 @@ impl Transport {
         packet: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>> {
-        let _serialize = self
-            .req_lock
+        let mut io = self
+            .writer
             .lock()
             .map_err(|_| Error::Other("HID送信ロックエラー".into()))?;
+        if let Some(budget) = self.read_budget.borrow().as_ref() {
+            budget.start_request()?;
+        }
+        let write_wait = self.read_time_left()?.map_or(500, |remaining| remaining.as_millis().min(500) as u32);
         if !self.is_alive() {
             return Err(Error::Disconnected);
         }
@@ -394,9 +455,9 @@ impl Transport {
             }
             slot.start(expected)?;
         }
-        if let Err(e) = writer.write_report(packet, out_len, 500) {
+        if let Err(e) = io.write_report(writer, packet, out_len, write_wait) {
             if let Ok(mut slot) = self.shared.slot.lock() {
-                slot.defer_reopen(timeout);
+                slot.expire(expected, timeout);
             }
             self.shared.mark_dead();
             self.stop_event.signal();
@@ -418,13 +479,49 @@ impl Transport {
                 slot.expire(expected, timeout);
                 return Err(Error::Timeout);
             }
+            let wait = match self.read_time_left() {
+                Ok(Some(budget)) => left.min(budget).min(Duration::from_millis(50)),
+                Ok(None) => left,
+                Err(error) => {
+                    slot.expire(expected, timeout);
+                    return Err(error);
+                }
+            };
             let (next, _) = self
                 .shared
                 .cv
-                .wait_timeout(slot, left)
+                .wait_timeout(slot, wait)
                 .map_err(|_| Error::Other("HID受信待機エラー".into()))?;
             slot = next;
         }
+    }
+
+    // Bound discovery and display reads. Flash transactions use their own timeouts
+    // and may run through verification or rollback after shutdown is requested.
+    pub fn with_read_budget<T>(&self, budget: &Arc<ReadBudget>, read: impl FnOnce() -> T) -> T {
+        let previous = self.read_budget.replace(Some(budget.clone()));
+        let result = read();
+        self.read_budget.replace(previous);
+        result
+    }
+
+    fn read_time_left(&self) -> Result<Option<Duration>> {
+        self.read_budget.borrow().as_ref().map(|budget| budget.time_left()).transpose()
+    }
+
+    pub fn wait_for_retired_reads(&self, budget: &ReadBudget) -> Result<()> {
+        let reopen_after = self.shared.slot.lock().ok().and_then(|slot| slot.reopen_after);
+        if let Some(until) = reopen_after {
+            loop {
+                let wait = until.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    break;
+                }
+                std::thread::sleep(wait.min(budget.time_left()?).min(Duration::from_millis(25)));
+            }
+        }
+        budget.time_left()?;
+        Ok(())
     }
 
     /// Check the entire sector-write sequence before opening a device write session.
@@ -442,12 +539,11 @@ impl Transport {
         Ok(())
     }
 
-    /// Sends a HID++ 2.0 request. Short replies are zero-padded for callers
-    /// that only need the leading bytes.
+    /// Sends a HID++ 2.0 request with the minimum payload length required by the function.
     pub fn request20(
-        &self, dev: u8, feature: u8, function: u8, params: &[u8], timeout: Duration,
+        &self, dev: u8, feature: u8, function: u8, params: &[u8], timeout: Duration, min_len: usize,
     ) -> Result<Vec<u8>> {
-        self.request20_with_payload(dev, feature, function, params, timeout, ReplyPayload::Hidpp20)
+        self.request20_with_payload(dev, feature, function, params, timeout, ReplyPayload::Hidpp20(min_len))
     }
 
     pub fn request20_long(
@@ -488,7 +584,7 @@ impl Transport {
         self.exchange(
             &self.long_tx,
             self.long_out_len,
-            ExpectedReply { key: [device_index, 0, fn_sw], payload: ReplyPayload::Hidpp20, echo: Some((2, token)) },
+            ExpectedReply { key: [device_index, 0, fn_sw], payload: ReplyPayload::Hidpp20(3), echo: Some((2, token)) },
             &packet,
             timeout,
         )
@@ -548,13 +644,19 @@ impl Drop for Transport {
 mod tests {
     use super::*;
 
+    fn long_report(prefix: &[u8]) -> [u8; LONG_LEN] {
+        let mut bytes = [0; LONG_LEN];
+        bytes[..prefix.len()].copy_from_slice(prefix);
+        bytes
+    }
+
     fn waiting_shared(key: [u8; 3]) -> SharedState {
         let s = SharedState {
             slot: Mutex::new(ReplySlot::default()),
             cv: Condvar::new(),
             alive: AtomicBool::new(true),
         };
-        s.slot.lock().unwrap().start(ExpectedReply { key, payload: ReplyPayload::Hidpp20, echo: None }).unwrap();
+        s.slot.lock().unwrap().start(ExpectedReply { key, payload: ReplyPayload::Hidpp20(3), echo: None }).unwrap();
         s
     }
 
@@ -562,8 +664,8 @@ mod tests {
     fn matches_expected_reply_and_ignores_other_sw_id() {
         let s = waiting_shared([0x01, 0x0C, 0x2E]);
         // WirelessBattery reply (SW_ID = 0x0D) must not match SW_ID = 0x0E
-        assert!(!s.deliver(&[0x11, 0x01, 0x0C, 0x2D, 0, 0, 0]));
-        assert!(s.deliver(&[0x11, 0x01, 0x0C, 0x2E, 0x06, 0x40, 0x00]));
+        assert!(!s.deliver(&long_report(&[0x11, 0x01, 0x0C, 0x2D, 0, 0, 0])));
+        assert!(s.deliver(&long_report(&[0x11, 0x01, 0x0C, 0x2E, 0x06, 0x40, 0x00])));
         let reply = s.slot.lock().unwrap().reply.take().unwrap().unwrap();
         assert_eq!(&reply[..3], &[0x06, 0x40, 0x00]);
     }
@@ -578,7 +680,7 @@ mod tests {
         ));
 
         let s2 = waiting_shared([0x01, 0x09, 0x0E]);
-        assert!(s2.deliver(&[0x11, 0x01, 0xFF, 0x09, 0x0E, 0x07, 0x00]));
+        assert!(s2.deliver(&long_report(&[0x11, 0x01, 0xFF, 0x09, 0x0E, 0x07, 0x00])));
         assert!(matches!(
             s2.slot.lock().unwrap().reply.take(),
             Some(Err(Error::Hidpp20(0x07, _)))
@@ -589,15 +691,15 @@ mod tests {
     fn timed_out_reply_cannot_satisfy_the_next_request() {
         let key = [1, 9, 0x5E];
         let shared = waiting_shared(key);
-        let expected = ExpectedReply { key, payload: ReplyPayload::Hidpp20, echo: None };
+        let expected = ExpectedReply { key, payload: ReplyPayload::Hidpp20(3), echo: None };
         {
             let mut slot = shared.slot.lock().unwrap();
             slot.expire(expected, Duration::ZERO);
             assert!(matches!(slot.start(expected), Err(Error::Timeout)));
-            slot.start(ExpectedReply { key: [1, 9, 0x4E], payload: ReplyPayload::Hidpp20, echo: None }).unwrap();
+            slot.start(ExpectedReply { key: [1, 9, 0x4E], payload: ReplyPayload::Hidpp20(3), echo: None }).unwrap();
         }
-        assert!(!shared.deliver(&[0x11, 1, 9, 0x5E, 2, 0]));
-        assert!(shared.deliver(&[0x11, 1, 9, 0x4E, 0, 1]));
+        assert!(!shared.deliver(&long_report(&[0x11, 1, 9, 0x5E, 2, 0])));
+        assert!(shared.deliver(&long_report(&[0x11, 1, 9, 0x4E, 0, 1])));
     }
 
     #[test]
@@ -605,11 +707,11 @@ mod tests {
         let shared = waiting_shared([1, 0, 0x1E]);
         shared.slot.lock().unwrap().start(ExpectedReply {
             key: [1, 0, 0x1E],
-            payload: ReplyPayload::Hidpp20,
+            payload: ReplyPayload::Hidpp20(3),
             echo: Some((2, 0x42)),
         }).unwrap();
-        assert!(!shared.deliver(&[0x11, 1, 0, 0x1E, 2, 0, 0x41]));
-        assert!(shared.deliver(&[0x11, 1, 0, 0x1E, 2, 0, 0x42]));
+        assert!(!shared.deliver(&long_report(&[0x11, 1, 0, 0x1E, 2, 0, 0x41])));
+        assert!(shared.deliver(&long_report(&[0x11, 1, 0, 0x1E, 2, 0, 0x42])));
     }
 
     #[test]
@@ -630,6 +732,36 @@ mod tests {
         report[4] = 0x24;
         assert!(!shared.deliver(&report[..SHORT_LEN]));
         assert!(shared.deliver(&report));
+    }
+
+    #[test]
+    fn validates_report_length_without_padding_short_payloads() {
+        let key = [1, 9, 0x2e];
+        let shared = waiting_shared(key);
+        let short = [REPORT_SHORT, 1, 9, 0x2e, 1, 2, 3];
+        let padded_short = long_report(&short);
+        assert!(!shared.deliver(&short[..6]));
+        assert!(!shared.deliver(&[REPORT_LONG, 1, 9, 0x2e, 1, 2, 3]));
+        assert!(shared.deliver(&padded_short));
+        assert_eq!(shared.slot.lock().unwrap().reply.take().unwrap().unwrap(), [1, 2, 3]);
+
+        shared.slot.lock().unwrap().start(ExpectedReply {
+            key, payload: ReplyPayload::Hidpp20(4), echo: None,
+        }).unwrap();
+        assert!(shared.deliver(&padded_short));
+        assert!(matches!(shared.slot.lock().unwrap().reply.take(), Some(Err(Error::Other(_)))));
+    }
+
+    #[test]
+    fn read_budget_checks_shutdown_deadline_and_request_limit() {
+        let stop = Arc::new(AtomicBool::new(false));
+        assert!(matches!(ReadBudget::new(Duration::ZERO, &stop).start_request(), Err(Error::ReadInterrupted)));
+        let budget = ReadBudget::new(Duration::from_secs(30), &stop);
+        budget.requests.store(MAX_READ_REQUESTS - 1, Ordering::Relaxed);
+        assert!(budget.start_request().is_ok());
+        assert!(matches!(budget.start_request(), Err(Error::ReadInterrupted)));
+        stop.store(true, Ordering::Release);
+        assert!(matches!(budget.time_left(), Err(Error::ReadInterrupted)));
     }
 
     #[test]
@@ -661,8 +793,8 @@ mod tests {
     #[test]
     fn classifies_unsolicited_notifications() {
         assert!(is_unsolicited_notification(&[0x10, 0x01, 0x41, 0x04, 0, 0, 0]));
-        assert!(is_unsolicited_notification(&[0x11, 0x01, 0x0C, 0x00, 0x03, 0x20]));
-        assert!(!is_unsolicited_notification(&[0x11, 0x01, 0x06, 0x0D, 0, 0]));
+        assert!(is_unsolicited_notification(&long_report(&[0x11, 0x01, 0x0C, 0x00, 0x03, 0x20])));
+        assert!(!is_unsolicited_notification(&long_report(&[0x11, 0x01, 0x06, 0x0D, 0, 0])));
         assert!(!is_unsolicited_notification(&[0x10, 0xFF, 0x81, 0x02, 0, 1, 0]));
     }
 }

@@ -44,7 +44,7 @@ fn print_memory_stats() {
 fn run_probe() -> i32 {
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     let mut mgr = MouseManager::new(Arc::new(|_| {}));
-    let snap = mgr.scan_and_read();
+    let snap = mgr.scan(onboard::ProfileRead::Full);
 
     println!("=== GProTray Read-Only Probe ===");
     println!("Status: {:?}", snap.status);
@@ -159,9 +159,9 @@ fn run_cli_setting(setting: Setting) -> i32 {
             let mut mgr = MouseManager::new(Arc::new(|_| {}));
             mgr.scan_and_read();
             let actual = match setting {
-                Setting::Dpi { dpi, persistent } => mgr.set_user_dpi(dpi, persistent)
+                Setting::Dpi { dpi, persistent } => mgr.set_user_dpi(dpi, persistent, None)
                     .map(|snap| snap.dpi.map(|d| u32::from(d.current))),
-                Setting::Rate(hz) => mgr.set_report_rate(hz)
+                Setting::Rate(hz) => mgr.set_report_rate(hz, None)
                     .map(|snap| snap.report_rate.map(|rate| rate.current_hz)),
             };
             actual.map_err(|error| error.to_string())

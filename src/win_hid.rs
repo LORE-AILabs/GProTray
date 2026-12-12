@@ -57,7 +57,10 @@ pub fn str_to_utf16_z(s: &str) -> Vec<u16> {
 }
 
 /// Enumerates all present Logitech (`VID 0x046D`) HID interfaces.
-pub fn enumerate_logitech_hid() -> Vec<HidInterfaceInfo> {
+pub fn enumerate_logitech_hid(keep_scanning: impl Fn() -> bool) -> Vec<HidInterfaceInfo> {
+    if !keep_scanning() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut hid_guid = unsafe { std::mem::zeroed() };
     unsafe { HidD_GetHidGuid(&mut hid_guid) };
@@ -78,7 +81,7 @@ pub fn enumerate_logitech_hid() -> Vec<HidInterfaceInfo> {
     if_data.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
 
     let mut index = 0u32;
-    loop {
+    while keep_scanning() {
         let ok = unsafe {
             SetupDiEnumDeviceInterfaces(dev_info, null(), &hid_guid, index, &mut if_data)
         };
@@ -102,39 +105,9 @@ pub fn enumerate_logitech_hid() -> Vec<HidInterfaceInfo> {
             continue;
         }
 
-        let mut buf = vec![0u8; required as usize];
-        let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-        let cb_size = if cfg!(target_pointer_width = "64") {
-            8u32
-        } else {
-            6u32
-        };
-        unsafe { (*detail_ptr).cbSize = cb_size };
-
-        let ok = unsafe {
-            SetupDiGetDeviceInterfaceDetailW(
-                dev_info,
-                &if_data,
-                detail_ptr,
-                required,
-                null_mut(),
-                null_mut(),
-            )
-        };
-        if ok == 0 {
+        let Some(path_utf16) = interface_path(dev_info, &if_data, required) else {
             continue;
-        }
-
-        // DevicePath begins at byte offset 4 of SP_DEVICE_INTERFACE_DETAIL_DATA_W.
-        let path_ptr = unsafe { buf.as_ptr().add(4) as *const u16 };
-        let max_u16 = (required as usize - 4) / 2;
-        let path_slice = unsafe { std::slice::from_raw_parts(path_ptr, max_u16) };
-        let nul_pos = path_slice
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(path_slice.len());
-        let mut path_utf16 = path_slice[..nul_pos].to_vec();
-        path_utf16.push(0);
+        };
         let path = utf16_z_to_string(&path_utf16);
 
         if !path.to_ascii_lowercase().contains("vid_046d") {
@@ -209,6 +182,30 @@ pub fn enumerate_logitech_hid() -> Vec<HidInterfaceInfo> {
     out
 }
 
+fn interface_path(dev_info: isize, interface: &SP_DEVICE_INTERFACE_DATA, required: u32) -> Option<Vec<u16>> {
+    const PATH_OFFSET: usize = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+    const _: () = assert!(std::mem::align_of::<u32>() >= std::mem::align_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>());
+    const _: () = assert!(PATH_OFFSET % std::mem::align_of::<u16>() == 0);
+
+    // The flexible array follows cbSize. The Windows ABI uses 8 on 64-bit and 6 on 32-bit.
+    let mut storage = vec![0u32; (required as usize).div_ceil(size_of::<u32>())];
+    let detail = storage.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+    storage[0] = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
+    let ok = unsafe {
+        SetupDiGetDeviceInterfaceDetailW(dev_info, interface, detail, required, null_mut(), null_mut())
+    };
+    if ok == 0 {
+        return None;
+    }
+    // The FFI writes UTF-16 within the aligned allocation and within required bytes.
+    let path = unsafe {
+        let start = storage.as_ptr().cast::<u8>().add(PATH_OFFSET).cast::<u16>();
+        std::slice::from_raw_parts(start, (required as usize - PATH_OFFSET) / size_of::<u16>())
+    };
+    let end = path.iter().position(|&unit| unit == 0)?;
+    Some(path[..=end].to_vec())
+}
+
 fn check_write_length(written: u32, expected: usize) -> io::Result<()> {
     if written as usize == expected {
         Ok(())
@@ -246,76 +243,17 @@ impl HidHandle {
         Ok(Self { handle: h })
     }
 
-    pub fn write_report(&self, packet: &[u8], out_len: usize, timeout_ms: u32) -> io::Result<()> {
-        let len = out_len.max(packet.len());
-        let mut buf = vec![0u8; len];
-        buf[..packet.len()].copy_from_slice(packet);
-
-        let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
-        if ev.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-
-        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-        ov.hEvent = ev;
-        let mut written = 0u32;
-        let ok = unsafe {
-            WriteFile(
-                self.handle,
-                buf.as_ptr(),
-                buf.len() as u32,
-                &mut written,
-                &mut ov,
-            )
-        };
-
-        let result = if ok != 0 {
-            check_write_length(written, len)
-        } else {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_IO_PENDING {
-                let wait = unsafe { WaitForSingleObject(ev, timeout_ms) };
-                if wait != WAIT_OBJECT_0 {
-                    unsafe { CancelIoEx(self.handle, &ov) };
-                }
-                // Cancellation races completion. Keep the buffer and OVERLAPPED alive
-                // until Windows reports the final result, and never send again here.
-                let done = unsafe { GetOverlappedResult(self.handle, &ov, &mut written, 1) };
-                if done != 0 {
-                    check_write_length(written, len)
-                } else {
-                    let err = unsafe { GetLastError() };
-                    if wait != WAIT_OBJECT_0 && err == ERROR_OPERATION_ABORTED {
-                        Err(io::Error::new(io::ErrorKind::TimedOut, "HID write cancelled"))
-                    } else {
-                        Err(io::Error::from_raw_os_error(err as i32))
-                    }
-                }
-            } else if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) {
-                // The driver rejected WriteFile before starting a transfer.
-                let sent = unsafe {
-                    HidD_SetOutputReport(self.handle, buf.as_mut_ptr().cast(), len as u32)
-                };
-                if sent != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-            } else {
-                Err(io::Error::from_raw_os_error(err as i32))
-            }
-        };
-
-        unsafe { CloseHandle(ev) };
-        result
-    }
-
     /// Reads one HID input report, cancelling immediately if `stop_event` is signaled.
     /// Returns `Ok(None)` when `stop_event` was signaled.
-    pub fn read_report_cancellable(
+    pub fn read_report_cancellable<'a>(
         &self,
-        in_len: usize,
+        buf: &'a mut [u8],
         io_event: HANDLE,
         stop_event: HANDLE,
-    ) -> io::Result<Option<Vec<u8>>> {
-        unsafe { ResetEvent(io_event) };
-        let mut buf = vec![0u8; in_len.max(64)];
+    ) -> io::Result<Option<&'a [u8]>> {
+        if unsafe { ResetEvent(io_event) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.hEvent = io_event;
 
@@ -324,15 +262,14 @@ impl HidHandle {
             ReadFile(
                 self.handle,
                 buf.as_mut_ptr(),
-                in_len as u32,
+                buf.len() as u32,
                 &mut got,
                 &mut ov,
             )
         };
 
         if ok != 0 {
-            buf.truncate(got as usize);
-            return Ok(Some(buf));
+            return Ok(Some(&buf[..got as usize]));
         }
 
         let err = unsafe { GetLastError() };
@@ -347,14 +284,83 @@ impl HidHandle {
             if done == 0 {
                 return Err(io::Error::last_os_error());
             }
-            buf.truncate(got as usize);
-            Ok(Some(buf))
+            Ok(Some(&buf[..got as usize]))
         } else {
+            let error = (wait != WAIT_OBJECT_0 + 1).then(io::Error::last_os_error);
             unsafe {
                 CancelIoEx(self.handle, &ov);
                 GetOverlappedResult(self.handle, &ov, &mut got, 1);
             }
-            Ok(None)
+            error.map_or(Ok(None), Err)
+        }
+    }
+}
+
+pub struct ReportWriter {
+    event: WinEvent,
+    buffer: Vec<u8>,
+}
+
+impl ReportWriter {
+    pub fn new(capacity: usize) -> io::Result<Self> {
+        Ok(Self { event: WinEvent::new_manual_reset()?, buffer: vec![0; capacity] })
+    }
+
+    pub fn write_report(&mut self, hid: &HidHandle, packet: &[u8], out_len: usize, timeout_ms: u32) -> io::Result<()> {
+        let len = out_len.max(packet.len());
+        let buf = self.buffer.get_mut(..len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "HID output report exceeds buffer length"))?;
+        buf.fill(0);
+        buf[..packet.len()].copy_from_slice(packet);
+
+        let ev = self.event.raw();
+        if unsafe { ResetEvent(ev) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = ev;
+        let mut written = 0u32;
+        let ok = unsafe {
+            WriteFile(
+                hid.handle,
+                buf.as_ptr(),
+                buf.len() as u32,
+                &mut written,
+                &mut ov,
+            )
+        };
+
+        if ok != 0 {
+            check_write_length(written, len)
+        } else {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                let wait = unsafe { WaitForSingleObject(ev, timeout_ms) };
+                if wait != WAIT_OBJECT_0 {
+                    unsafe { CancelIoEx(hid.handle, &ov) };
+                }
+                // Cancellation races completion. Keep the buffer and OVERLAPPED alive
+                // until Windows reports the final result, and never send again here.
+                let done = unsafe { GetOverlappedResult(hid.handle, &ov, &mut written, 1) };
+                if done != 0 {
+                    check_write_length(written, len)
+                } else {
+                    let err = unsafe { GetLastError() };
+                    if wait != WAIT_OBJECT_0 && err == ERROR_OPERATION_ABORTED {
+                        Err(io::Error::new(io::ErrorKind::TimedOut, "HID write cancelled"))
+                    } else {
+                        Err(io::Error::from_raw_os_error(err as i32))
+                    }
+                }
+            } else if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) {
+                // The driver rejected WriteFile before starting a transfer.
+                let sent = unsafe {
+                    HidD_SetOutputReport(hid.handle, buf.as_mut_ptr().cast(), len as u32)
+                };
+                if sent != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+            } else {
+                Err(io::Error::from_raw_os_error(err as i32))
+            }
         }
     }
 }

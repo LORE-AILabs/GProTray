@@ -1,7 +1,9 @@
 //! Scoped DPI preferences and the bounded recovery policy.
 
-use std::io;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::mouse::{ConnectionStatus, MouseSnapshot};
@@ -41,36 +43,68 @@ impl DpiScope {
         })
     }
 
-    fn path(&self) -> PathBuf {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| ".".into());
-        base.join("GProTray")
-            .join("preferred_dpi")
-            .join(format!("{}-{:04x}.txt", self.unit_id, self.sector))
+    fn path(&self) -> io::Result<PathBuf> {
+        Ok(settings_directory()?.join("preferred_dpi")
+            .join(format!("{}-{:04x}.txt", self.unit_id, self.sector)))
     }
 
     pub fn load(&self) -> io::Result<Option<u16>> {
-        match std::fs::read_to_string(self.path()) {
-            Ok(value) => value
-                .trim()
-                .parse::<u16>()
-                .ok()
-                .filter(|&dpi| dpi != 0)
-                .map(Some)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "保存 DPI が不正です")),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
-        }
+        load_preference(&self.path()?)
     }
 
     pub fn save(&self, dpi: u16) -> io::Result<()> {
-        let path = self.path();
-        std::fs::create_dir_all(path.parent().expect("preference directory"))?;
-        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&temporary, dpi.to_string())?;
-        std::fs::rename(temporary, path)
+        save_preference(&self.path()?, dpi)
     }
+}
+
+pub fn settings_directory() -> io::Result<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("GProTray"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA の絶対パスを取得できません"))
+}
+
+const MAX_PREFERENCE_BYTES: u64 = 64;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn load_preference(path: &Path) -> io::Result<Option<u16>> {
+    match File::open(path) {
+        Ok(file) => {
+            let mut value = String::new();
+            file.take(MAX_PREFERENCE_BYTES + 1).read_to_string(&mut value)?;
+            (value.len() as u64 <= MAX_PREFERENCE_BYTES)
+                .then(|| value.trim().parse::<u16>().ok())
+                .flatten()
+                .filter(|&dpi| dpi != 0)
+                .map(Some)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "保存 DPI が不正です"))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn save_preference(path: &Path, dpi: u16) -> io::Result<()> {
+    if dpi == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "保存 DPI が不正です"));
+    }
+    fs::create_dir_all(path.parent().expect("preference directory"))?;
+    let (mut file, temporary) = loop {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_extension(format!("{}-{sequence}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&temporary) {
+            Ok(file) => break (file, temporary),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    };
+    let written = file.write_all(dpi.to_string().as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +197,28 @@ mod tests {
         assert_eq!(DpiScope::new("abcd1234", 2, 1), DpiScope::new("abcd1234", 2, 0));
         assert_eq!(DpiScope::new("00000000", 1, 1), None);
         assert_eq!(DpiScope::new("abcd1234", 1, 0), None);
+    }
+
+    #[test]
+    fn preferences_replace_an_existing_value_and_reject_oversized_input() {
+        let base = std::env::temp_dir().join(format!(
+            "gprotray-dpi-{}-{}", std::process::id(), TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = base.join("dpi.txt");
+        assert_eq!(load_preference(&path).unwrap(), None);
+        save_preference(&path, 800).unwrap();
+        save_preference(&path, 1600).unwrap();
+        assert_eq!(load_preference(&path).unwrap(), Some(1600));
+        assert!(save_preference(&path, 0).is_err());
+        assert_eq!(load_preference(&path).unwrap(), Some(1600));
+
+        fs::write(&path, format!("800{}", " ".repeat(MAX_PREFERENCE_BYTES as usize))).unwrap();
+        assert_eq!(load_preference(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let destination = base.join("directory.txt");
+        fs::create_dir(&destination).unwrap();
+        assert!(save_preference(&destination, 1200).is_err());
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

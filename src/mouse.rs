@@ -9,14 +9,16 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::dpi_restore::DpiScope;
 use crate::hidpp::{
-    CollectionLayout, Error, EventSink, Result, Transport, DIRECT_INDEX, HIDPP_LONG_USAGE, HIDPP_SHORT_USAGE,
+    CollectionLayout, Error, EventSink, ReadBudget, Result, Transport, DIRECT_INDEX, HIDPP_LONG_USAGE, HIDPP_SHORT_USAGE,
     HIDPP_USAGE_PAGE,
 };
-use crate::onboard::{self, LedEffect, OnboardSnapshot, ProfileEdit};
+use crate::onboard::{self, LedEffect, OnboardInfo, OnboardSnapshot, ProfileEdit, ProfileRead, ProfileRevision};
 use crate::win_hid::{enumerate_logitech_hid, HidInterfaceInfo};
 
 pub mod feature {
@@ -39,6 +41,11 @@ const RECEIVER_PIDS: &[u16] = &[
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
 const TIMEOUT: Duration = Duration::from_millis(1500);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(5);
+const FULL_SCAN_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_FEATURES: u8 = 96;
+const MAX_FIRMWARE_ENTITIES: u8 = 16;
+const MAX_DEVICE_NAME_BYTES: usize = 64;
 const EXTENDED_RATES: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +86,7 @@ pub struct MouseSnapshot {
     pub status: ConnectionStatus,
     pub transport_path: String,
     pub device_index: u8,
+    pub generation: u64,
     pub receiver_vid: u16,
     pub receiver_pid: u16,
     pub receiver_product: String,
@@ -89,6 +97,7 @@ pub struct MouseSnapshot {
     pub firmware_version: Option<String>,
     pub protocol: Option<(u8, u8)>,
     pub features: BTreeMap<u16, FeatureEntry>,
+    pub(crate) discovery_complete: bool,
     pub dpi: Option<DpiInfo>,
     pub report_rate: Option<ReportRateInfo>,
     pub onboard: Option<OnboardSnapshot>,
@@ -102,6 +111,7 @@ impl Default for MouseSnapshot {
             status: ConnectionStatus::Disconnected,
             transport_path: String::new(),
             device_index: 0,
+            generation: 0,
             receiver_vid: 0,
             receiver_pid: 0,
             receiver_product: String::new(),
@@ -112,6 +122,7 @@ impl Default for MouseSnapshot {
             firmware_version: None,
             protocol: None,
             features: BTreeMap::new(),
+            discovery_complete: false,
             dpi: None,
             report_rate: None,
             onboard: None,
@@ -189,6 +200,69 @@ pub fn parse_model_ids(r: &[u8]) -> Vec<u16> {
     ids
 }
 
+const G_PRO_WIRELESS_PIDS: &[u16] = &[0x4079, 0xC088, 0xAADF];
+
+fn supported_model(device_index: u8, usb_pid: u16, model_ids: &[u16]) -> bool {
+    if device_index == DIRECT_INDEX {
+        G_PRO_WIRELESS_PIDS.contains(&usb_pid)
+            && model_ids.iter().all(|id| G_PRO_WIRELESS_PIDS.contains(id))
+    } else {
+        !model_ids.is_empty() && model_ids.iter().all(|id| G_PRO_WIRELESS_PIDS.contains(id))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceTarget {
+    path: String,
+    index: u8,
+    generation: u64,
+    unit_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WriteTarget {
+    pub device: DeviceTarget,
+    active: (u8, u16),
+}
+
+impl MouseSnapshot {
+    fn is_supported_model(&self) -> bool {
+        supported_model(self.device_index, self.receiver_pid, &self.model_ids)
+    }
+
+    pub fn device_target(&self) -> Option<DeviceTarget> {
+        if self.status != ConnectionStatus::Connected || !self.discovery_complete || !self.is_supported_model() {
+            return None;
+        }
+        let unit_id = self.unit_id.as_ref()?;
+        if unit_id == "00000000" || unit_id == "ffffffff" {
+            return None;
+        }
+        Some(DeviceTarget {
+            path: self.transport_path.clone(),
+            index: self.device_index,
+            generation: self.generation,
+            unit_id: unit_id.clone(),
+        })
+    }
+
+    pub fn write_target(&self) -> Option<WriteTarget> {
+        let onboard = self.onboard.as_ref().filter(|ob| ob.info.supports_writes())?;
+        if onboard.directory_status != onboard::ProfileReadStatus::Ready {
+            return None;
+        }
+        let active = (onboard.mode, onboard.active_sector);
+        if active != (2, 0) && (active.0 != 1 || !onboard.profiles.iter().any(|p| p.sector == active.1 && p.enabled)) {
+            return None;
+        }
+        Some(WriteTarget { device: self.device_target()?, active })
+    }
+}
+
+fn target_changed() -> Error {
+    Error::Other("操作対象のマウスまたはプロファイルが変わりました。状態を再読み込みしてください".into())
+}
+
 fn marketing_name(pid: u16) -> Option<&'static str> {
     match pid {
         0x4079 | 0xC088 | 0xAADF => Some("G PRO Wireless"),
@@ -202,8 +276,8 @@ pub struct HidCollectionPair {
     pub short: Option<HidInterfaceInfo>,
 }
 
-pub fn find_hidpp_collections() -> Vec<HidCollectionPair> {
-    let all = enumerate_logitech_hid();
+fn find_hidpp_collections(keep_scanning: impl Fn() -> bool) -> Vec<HidCollectionPair> {
+    let all = enumerate_logitech_hid(keep_scanning);
     let mut shorts: HashMap<String, HidInterfaceInfo> = HashMap::new();
     let mut longs = Vec::new();
 
@@ -234,6 +308,8 @@ pub struct MouseManager {
     enable_notifications: bool,
     notification_errors: HashMap<String, String>,
     pending_notifications: HashSet<String>,
+    stop: Arc<AtomicBool>,
+    generation: u64,
 }
 
 impl MouseManager {
@@ -245,49 +321,97 @@ impl MouseManager {
             enable_notifications: false,
             notification_errors: HashMap::new(),
             pending_notifications: HashSet::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+            generation: 0,
         }
     }
 
-    pub fn new_with_notifications(events: EventSink) -> Self {
-        Self {
-            transports: HashMap::new(),
-            events,
-            last_connected: None,
-            enable_notifications: true,
-            notification_errors: HashMap::new(),
-            pending_notifications: HashSet::new(),
-        }
+    pub fn new_with_notifications(events: EventSink, stop: Arc<AtomicBool>) -> Self {
+        Self { enable_notifications: true, stop, ..Self::new(events) }
     }
 
-    /// Scans Logitech HID++ interfaces and reads the mouse state.
     pub fn scan_and_read(&mut self) -> MouseSnapshot {
-        let snapshot = self.scan_once();
-        if snapshot.status != ConnectionStatus::Connected && self.transports.values().any(Transport::needs_reopen) {
-            return self.scan_once();
+        self.scan(ProfileRead::Live)
+    }
+
+    pub fn scan(&mut self, read: ProfileRead) -> MouseSnapshot {
+        let budget = self.read_budget(read);
+        self.scan_with_budget(read, &budget)
+    }
+
+    pub fn resync(&mut self, read: ProfileRead) -> MouseSnapshot {
+        let budget = self.read_budget(read);
+        self.refresh_selected_with_budget(read, None, &budget)
+            .unwrap_or_else(|_| self.scan_with_budget(read, &budget))
+    }
+
+    fn read_budget(&self, read: ProfileRead) -> Arc<ReadBudget> {
+        let timeout = if read == ProfileRead::Full { FULL_SCAN_TIMEOUT } else { SCAN_TIMEOUT };
+        ReadBudget::new(timeout, &self.stop)
+    }
+
+    fn scan_with_budget(&mut self, read: ProfileRead, budget: &Arc<ReadBudget>) -> MouseSnapshot {
+        let mut snapshot = self.scan_once(read, budget);
+        let needs_reopen = if snapshot.status == ConnectionStatus::Connected {
+            self.transports.get(&snapshot.transport_path).is_some_and(Transport::needs_reopen)
+        } else {
+            self.transports.values().any(Transport::needs_reopen)
+        };
+        if budget.time_left().is_ok() && needs_reopen {
+            snapshot = self.scan_once(read, budget);
         }
         snapshot
     }
 
-    fn scan_once(&mut self) -> MouseSnapshot {
-        let pairs = find_hidpp_collections();
+    // Feature indices, identity and capability lists belong to this connection.
+    // Topology changes discard the snapshot, and each sync rechecks the unit ID.
+    // The onboard cache also expires on a mode/sector change or onboard notification.
+    // Manual refresh and the editor read the device again, including silent external edits.
+    pub fn invalidate_connection(&mut self) {
+        self.last_connected = None;
+    }
+
+    pub fn prepare_resume(&mut self) {
+        if let Some(snap) = &mut self.last_connected {
+            self.generation += 1;
+            snap.generation = self.generation;
+            snap.onboard = None;
+        }
+    }
+
+    fn scan_once(&mut self, read: ProfileRead, budget: &Arc<ReadBudget>) -> MouseSnapshot {
+        let mut pairs = find_hidpp_collections(|| budget.time_left().is_ok());
+        if budget.time_left().is_err() {
+            self.invalidate_connection();
+            return MouseSnapshot { warnings: vec!["機器の探索を中断しました".into()], ..Default::default() };
+        }
+        let previous_path = self.last_connected.as_ref().map(|s| s.transport_path.as_str());
+        pairs.sort_by_key(|p| (Some(p.long.path.as_str()) != previous_path,
+            !G_PRO_WIRELESS_PIDS.contains(&p.long.pid)));
         let layouts: HashMap<_, _> = pairs.iter().map(|p| {
             (p.long.path.as_str(), CollectionLayout::new(&p.long, p.short.as_ref()))
         }).collect();
+        let mut retired = HashSet::new();
         self.transports.retain(|path, tr| {
             if !layouts.get(path.as_str()).is_some_and(|layout| tr.matches_collections(layout))
                 || tr.needs_reopen()
             {
-                tr.wait_for_retired_replies();
-                return false;
+                retired.insert(path.clone());
+                return tr.wait_for_retired_reads(budget).is_err();
             }
             true
         });
+        if previous_path.is_some_and(|path| retired.contains(path)) {
+            self.invalidate_connection();
+        }
 
         let mut warnings = Vec::new();
-        let mut notification_errors = std::mem::take(&mut self.notification_errors);
-        notification_errors.retain(|path, _| pairs.iter().any(|p| p.long.path == *path));
+        self.notification_errors.retain(|path, _| layouts.contains_key(path.as_str()));
         self.pending_notifications.retain(|path| layouts.contains_key(path.as_str()));
         for pair in &pairs {
+            if budget.time_left().is_err() {
+                break;
+            }
             if !self.transports.contains_key(&pair.long.path) {
                 match Transport::open(&pair.long, pair.short.as_ref(), self.events.clone()) {
                     Ok(t) => {
@@ -299,48 +423,95 @@ impl MouseManager {
                     Err(e) => warnings.push(format!("HIDオープン失敗 ({}): {e}", pair.long.product)),
                 }
             }
-            if let Some(t) = self.transports.get(&pair.long.path) {
-                if self.pending_notifications.remove(&pair.long.path) || notification_errors.contains_key(&pair.long.path) {
-                    record_notification_result(&mut notification_errors, &pair.long.path, ensure_receiver_notifications(t));
-                }
-            }
         }
-        self.notification_errors = notification_errors;
 
         let mut sleeping_fallback: Option<MouseSnapshot> = None;
 
+        let mut read_only = None;
         for pair in &pairs {
+            if budget.time_left().is_err() {
+                break;
+            }
             let Some(tr) = self.transports.get(&pair.long.path) else {
                 continue;
             };
             let recv = is_receiver(pair.long.pid, &pair.long.product);
+            if tr.needs_reopen() {
+                continue;
+            }
             let paired_info = if recv {
-                read_receiver_paired_slots(tr)
+                tr.with_read_budget(budget, || read_receiver_paired_slots(tr))
             } else {
                 HashMap::new()
             };
-            let indices = if recv { receiver_probe_order(&paired_info) } else { vec![DIRECT_INDEX] };
+            let known_pairing = paired_info.values().any(|(pid, _)| G_PRO_WIRELESS_PIDS.contains(pid));
+            if recv && known_pairing {
+                refresh_receiver_notifications(tr, &pair.long.path, budget, &mut self.pending_notifications,
+                    &mut self.notification_errors);
+            }
+            let mut indices = if recv { receiver_probe_order(&paired_info) } else { vec![DIRECT_INDEX] };
+            indices.sort_by_key(|index| {
+                let selected = self.last_connected.as_ref().is_some_and(|s|
+                    s.transport_path == pair.long.path && s.device_index == *index && s.is_supported_model());
+                let supported = paired_info.get(index).is_some_and(|(pid, _)| G_PRO_WIRELESS_PIDS.contains(pid));
+                (!selected, !supported)
+            });
             let notification_warning = self.notification_errors.get(&pair.long.path).cloned();
 
             for idx in indices {
-                match tr.ping(idx, PROBE_TIMEOUT) {
-                    Ok(ping) if ping.len() >= 2 && ping[0] >= 2 => {
-                        let mut snap = read_connected_device(
-                            tr,
-                            &pair.long,
-                            idx,
-                            (ping[0], ping[1]),
-                            paired_info.get(&idx),
-                        );
+                if budget.time_left().is_err() {
+                    break;
+                }
+                match tr.with_read_budget(budget, || tr.ping(idx, PROBE_TIMEOUT)) {
+                    Ok(ping) if ping[0] >= 2 => {
+                        let protocol = (ping[0], ping[1]);
+                        let identity = tr.with_read_budget(budget, || read_root_identity(tr, idx, PROBE_TIMEOUT));
+                        let supported = identity.as_ref().is_ok_and(|(_, _, models)| {
+                            supported_model(idx, pair.long.pid, models)
+                                && paired_info.get(&idx).is_none_or(|(pid, _)|
+                                    *pid == 0 || G_PRO_WIRELESS_PIDS.contains(pid))
+                        });
+                        if !supported && read_only.is_none() {
+                            read_only = Some((pair, idx, protocol, paired_info.get(&idx).cloned()));
+                        }
+                        if !supported {
+                            continue;
+                        }
+
+                        if recv && !known_pairing {
+                            refresh_receiver_notifications(tr, &pair.long.path, budget, &mut self.pending_notifications,
+                                &mut self.notification_errors);
+                        }
+                        let previous = self.last_connected.as_ref().filter(|s|
+                            s.transport_path == pair.long.path && s.device_index == idx);
+                        let cached = previous.filter(|s| identity.as_ref().is_ok_and(|(index, unit, models)| {
+                            identity_matches(s, protocol, *index, unit, models)
+                        }));
+                        let mut snap = tr.with_read_budget(budget, || {
+                            let mut snap = cached.cloned().unwrap_or_else(||
+                                read_connected_device(tr, &pair.long, idx, protocol, paired_info.get(&idx)));
+                            if cached.is_some() {
+                                snap.warnings.clear();
+                            }
+                            refresh_state(tr, &mut snap, read);
+                            snap
+                        });
+                        if snap.generation == 0 {
+                            self.generation += 1;
+                            snap.generation = self.generation;
+                        }
+                        snap.receiver_notification_warning = self.notification_errors.get(&pair.long.path).cloned();
                         snap.warnings.extend(warnings);
-                        snap.receiver_notification_warning = notification_warning;
                         self.last_connected = Some(snap.clone());
                         return snap;
                     }
                     Ok(_) => {}
                     Err(Error::Timeout | Error::Hidpp10(_)) => {
                         if let Some((wpid, rname)) = paired_info.get(&idx) {
-                            if sleeping_fallback.is_none() {
+                            if sleeping_fallback.as_ref().is_none_or(|sleeping| {
+                                G_PRO_WIRELESS_PIDS.contains(wpid)
+                                    && !sleeping.model_ids.iter().any(|pid| G_PRO_WIRELESS_PIDS.contains(pid))
+                            }) {
                                 let name = marketing_name(*wpid)
                                     .map(str::to_string)
                                     .or_else(|| (!rname.is_empty()).then(|| rname.clone()))
@@ -365,6 +536,25 @@ impl MouseManager {
             }
         }
 
+        if budget.time_left().is_err() {
+            warnings.push("機器の探索を中断しました".into());
+        }
+        let supported_sleeping = sleeping_fallback.as_ref().is_some_and(|s|
+            s.model_ids.iter().any(|pid| G_PRO_WIRELESS_PIDS.contains(pid)));
+        if let Some((pair, idx, protocol, hint)) = read_only.filter(|_| !supported_sleeping) {
+            let tr = &self.transports[&pair.long.path];
+            let mut snap = tr.with_read_budget(budget, || {
+                let mut snap = read_connected_device(tr, &pair.long, idx, protocol, hint.as_ref());
+                refresh_state(tr, &mut snap, read);
+                snap
+            });
+            // Only selection through a successfully identified supported device can enable writes.
+            snap.discovery_complete = false;
+            snap.receiver_notification_warning = self.notification_errors.get(&pair.long.path).cloned();
+            snap.warnings.extend(warnings);
+            self.last_connected = Some(snap.clone());
+            return snap;
+        }
         self.last_connected = None;
         if let Some(mut snap) = sleeping_fallback {
             snap.warnings.extend(warnings);
@@ -382,23 +572,38 @@ impl MouseManager {
         if !self.enable_notifications {
             return;
         }
-        for pair in find_hidpp_collections() {
-            if !is_receiver(pair.long.pid, &pair.long.product) {
-                continue;
+        // Resume may use the previous target before discovery completes. Other receivers
+        // are checked by the next scan after identifying a supported pairing.
+        let Some(snap) = self.last_connected.as_ref().filter(|snap|
+            snap.is_supported_model() && is_receiver(snap.receiver_pid, &snap.receiver_product)) else {
+            return;
+        };
+        let path = snap.transport_path.clone();
+        let budget = ReadBudget::new(Duration::from_secs(2), &self.stop);
+        let pair = find_hidpp_collections(|| budget.time_left().is_ok()).into_iter()
+            .find(|p| p.long.path == path);
+        let Some((pair, tr)) = pair.zip(self.transports.get(&path)) else {
+            self.invalidate_connection();
+            return;
+        };
+        if !tr.matches_collections(&CollectionLayout::new(&pair.long, pair.short.as_ref())) || tr.needs_reopen() {
+            if tr.wait_for_retired_reads(&budget).is_ok() {
+                self.transports.remove(&path);
             }
-            if let Some(tr) = self.transports.get(&pair.long.path) {
-                if !tr.matches_collections(&CollectionLayout::new(&pair.long, pair.short.as_ref())) {
-                    tr.wait_for_retired_replies();
-                    self.transports.remove(&pair.long.path);
-                    continue;
-                }
-                record_notification_result(
-                    &mut self.notification_errors, &pair.long.path, ensure_receiver_notifications(tr),
-                );
-            }
+            self.invalidate_connection();
+            return;
+        }
+        let confirmed = tr.with_read_budget(&budget, || {
+            read_receiver_slot_wpid(tr, snap.device_index).is_some_and(|pid| G_PRO_WIRELESS_PIDS.contains(&pid))
+                || (tr.ping(snap.device_index, PROBE_TIMEOUT).is_ok()
+                    && cached_identity_matches(tr, snap, snap.protocol.unwrap_or_default()))
+        });
+        self.pending_notifications.insert(path.clone());
+        if confirmed {
+            refresh_receiver_notifications(tr, &path, &budget, &mut self.pending_notifications, &mut self.notification_errors);
         }
         if let Some(snap) = self.last_connected.as_mut() {
-            snap.receiver_notification_warning = self.notification_errors.get(&snap.transport_path).cloned();
+            snap.receiver_notification_warning = self.notification_errors.get(&path).cloned();
         }
     }
 
@@ -412,240 +617,311 @@ impl MouseManager {
         let tr = self
             .transports
             .get(&snap.transport_path)
-            .filter(|t| t.is_alive())
+            .filter(|t| !t.needs_reopen())
             .ok_or(Error::Disconnected)?;
         Ok((tr, snap))
+    }
+
+    pub fn read_editor(&mut self, expected: &DeviceTarget) -> Result<MouseSnapshot> {
+        let budget = self.read_budget(ProfileRead::Full);
+        self.refresh_selected_with_budget(ProfileRead::Full, Some(expected), &budget)
+    }
+
+    fn refresh_selected_with_budget(
+        &mut self, read: ProfileRead, expected: Option<&DeviceTarget>, budget: &Arc<ReadBudget>,
+    ) -> Result<MouseSnapshot> {
+        let (tr, mut snap) = self.connected_target()?;
+        let result = tr.with_read_budget(budget, || {
+            if let Some(target) = expected {
+                verify_device(tr, &snap, target, PROBE_TIMEOUT)?;
+            } else if !cached_identity_matches(tr, &snap, snap.protocol.ok_or(Error::Disconnected)?) {
+                return Err(target_changed());
+            }
+            snap.warnings.clear();
+            refresh_state(tr, &mut snap, read);
+            if self.stop.load(Ordering::Acquire) {
+                return Err(Error::ReadInterrupted);
+            }
+            Ok(snap)
+        });
+        self.last_connected = result.as_ref().ok().cloned();
+        result
     }
 
     /// Refreshes the selected profile and live DPI using cached feature indices.
     pub fn read_live_dpi(&mut self) -> Result<(MouseSnapshot, Option<DpiScope>)> {
         let (tr, mut snap) = self.connected_target()?;
-        let idx = snap.device_index;
-        let dpi = snap.dpi.as_mut().ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
-        dpi.current = read_current_dpi(tr, idx, &snap.features, dpi.feature_id)?;
-        let scope = if let Some(f) = snap.features.get(&feature::ONBOARD_PROFILES) {
-            let (mode, sector) = onboard::read_active_profile(tr, idx, f.index)?;
-            if let Some(ob) = snap.onboard.as_mut() {
-                ob.mode = mode;
-                ob.active_sector = sector;
+        let budget = ReadBudget::new(SCAN_TIMEOUT, &self.stop);
+        let result = tr.with_read_budget(&budget, || {
+            if !cached_identity_matches(tr, &snap, snap.protocol.ok_or(Error::Disconnected)?) {
+                return Err(target_changed());
             }
-            snap.unit_id.as_deref().and_then(|id| DpiScope::new(id, mode, sector))
-        } else {
-            None
-        };
-        self.last_connected = Some(snap.clone());
-        Ok((snap, scope))
+            let idx = snap.device_index;
+            let dpi = snap.dpi.as_mut().ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
+            dpi.current = read_current_dpi(tr, idx, &snap.features, dpi.feature_id)?;
+            if let Some(f) = snap.features.get(&feature::ONBOARD_PROFILES) {
+                snap.onboard = Some(onboard::refresh_snapshot(tr, idx, f.index, snap.onboard.take(), ProfileRead::Live)?);
+            }
+            let scope = snap.write_target().and_then(|_| DpiScope::from_snapshot(&snap));
+            Ok((snap, scope))
+        });
+        self.last_connected = result.as_ref().ok().map(|(snap, _)| snap.clone());
+        result
     }
 
-    pub fn set_user_dpi(&mut self, dpi: u16, persistent: bool) -> Result<MouseSnapshot> {
-        if !persistent {
-            return self.set_scoped_dpi(dpi, None);
+    fn writable_target(&self, expected: Option<&WriteTarget>) -> Result<(&Transport, MouseSnapshot, WriteTarget)> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(Error::ReadInterrupted);
         }
-        let (_, scope) = self.read_live_dpi()?;
-        let Some(scope) = scope else {
-            self.set_scoped_dpi(dpi, None)?;
-            return Err(Error::Other("DPI は変更されましたが、保存先となる機器・プロファイルを識別できません".into()));
-        };
-        let snap = self.set_scoped_dpi(dpi, Some(&scope))?;
-        scope.save(dpi).map_err(|e| Error::Other(format!("DPI は変更されましたが保存に失敗しました: {e}")))?;
+        let (tr, snap) = self.connected_target()?;
+        let target = snap.write_target().ok_or_else(|| Error::Other(
+            "機器またはオンボード形式を確認できないため、設定は読み取り専用です".into()
+        ))?;
+        if expected.is_some_and(|expected| expected.device != target.device || expected.active != target.active) {
+            return Err(target_changed());
+        }
+        verify_active(tr, &snap, &target, TIMEOUT)?;
+        Ok((tr, snap, target))
+    }
+
+    pub fn set_user_dpi(&mut self, dpi: u16, persistent: bool, expected: Option<&WriteTarget>) -> Result<MouseSnapshot> {
+        let snap = self.set_dpi(dpi, expected, None)?;
+        if persistent {
+            let completed = format!("DPI は {dpi} に変更・確認済みです");
+            let scope = DpiScope::from_snapshot(&snap).ok_or_else(|| Error::Other(
+                "保存先となる機器・プロファイルを識別できません".into()
+            ).after(&completed))?;
+            scope.save(dpi).map_err(|e| Error::Other(format!("復元 DPI の保存に失敗しました: {e}")).after(&completed))?;
+        }
         Ok(snap)
     }
 
     /// Checks identity and profile from the device before any automatic write.
-    pub fn set_scoped_dpi(&mut self, dpi: u16, expected: Option<&DpiScope>) -> Result<MouseSnapshot> {
-        let (tr, mut snap) = self.connected_target()?;
-        let idx = snap.device_index;
-        if let Some(expected) = expected {
-            let info = snap.features.get(&feature::DEVICE_INFO)
-                .ok_or(Error::Unsupported(feature::DEVICE_INFO))?;
-            let profile = snap.features.get(&feature::ONBOARD_PROFILES)
-                .ok_or(Error::Unsupported(feature::ONBOARD_PROFILES))?;
-            let unit = tr.request20(idx, info.index, 0, &[], TIMEOUT)?;
-            let (mode, sector) = onboard::read_active_profile(tr, idx, profile.index)?;
-            if DpiScope::new(&format_unit_id(&unit), mode, sector).as_ref() != Some(expected) {
-                return Err(Error::Other("DPI変更前にマウスまたはプロファイルが切り替わりました".into()));
-            }
+    pub fn set_scoped_dpi(&mut self, dpi: u16, scope: &DpiScope) -> Result<MouseSnapshot> {
+        self.set_dpi(dpi, None, Some(scope))
+    }
+
+    fn set_dpi(&mut self, dpi: u16, expected: Option<&WriteTarget>, scope: Option<&DpiScope>) -> Result<MouseSnapshot> {
+        let (tr, mut snap, target) = self.writable_target(expected)?;
+        if scope.is_some_and(|scope| DpiScope::from_snapshot(&snap).as_ref() != Some(scope)) {
+            return Err(target_changed());
         }
-        let info = snap.dpi.as_mut().ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
+        writable_board(tr, &snap)?;
+        let info = snap.dpi.as_ref().ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
         validate_dpi(info, dpi)?;
-        info.current = write_dpi_verified(tr, idx, &snap.features, info.feature_id, dpi)?.x;
+        let actual = write_dpi_verified(tr, snap.device_index, &snap.features, info.feature_id, dpi, || {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(Error::ReadInterrupted);
+            }
+            verify_active(tr, &snap, &target, TIMEOUT)?;
+            if self.stop.load(Ordering::Acquire) {
+                return Err(Error::ReadInterrupted);
+            }
+            Ok(())
+        })?;
+        verify_active(tr, &snap, &target, TIMEOUT)
+            .map_err(|error| error.after(format!("DPI を {dpi} に変更しました")))?;
+        snap.dpi.as_mut().expect("DPI feature was checked").current = actual.x;
         self.last_connected = Some(snap.clone());
         Ok(snap)
     }
 
-    pub fn set_report_rate(&mut self, hz: u32) -> Result<MouseSnapshot> {
-        let (tr, mut snap) = self.connected_target()?;
-        let info = snap
-            .report_rate
-            .as_ref()
-            .ok_or(Error::Unsupported(feature::REPORT_RATE))?;
-        if !info.supported_hz.contains(&hz) {
-            return Err(Error::Other(format!(
-                "{hz} Hz はこのマウスでサポートされていません"
-            )));
+    pub fn set_report_rate(&mut self, hz: u32, expected: Option<&WriteTarget>) -> Result<MouseSnapshot> {
+        let (tr, mut snap, target) = self.writable_target(expected)?;
+        let board = writable_board(tr, &snap)?;
+        let rate = snap.report_rate.as_ref().ok_or(Error::Unsupported(feature::REPORT_RATE))?;
+        if !rate.supported_hz.contains(&hz) {
+            return Err(Error::Other(format!("{hz} Hz はこのマウスでサポートされていません")));
         }
-
         let dev_idx = snap.device_index;
-        let onboard_feature = snap.features.get(&feature::ONBOARD_PROFILES);
-        let active = onboard_feature.map(|f| onboard::read_active_profile(tr, dev_idx, f.index)).transpose()?;
-
-        if let Some((f, (1, _))) = onboard_feature.zip(active) {
-            let profile = onboard::ActiveProfileSector::read(tr, dev_idx, f.index)?;
+        let feat_idx = onboard_feature_index(&snap)?;
+        if target.active.0 == 1 {
+            let profile = onboard::ActiveProfileSector::read(tr, dev_idx, feat_idx, &board, target.active)?;
             let patched = profile.patch_rate(hz)?;
             let dpi = snap.dpi.as_ref().ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
-            let (changed, previous) = profile.save(tr, dev_idx, f.index, snap.unit_id.as_deref(), &patched, || {
-                read_dpi_sample(tr, dev_idx, &snap.features, dpi.feature_id, TIMEOUT)
-            })?;
+            let (changed, previous) = profile.save(tr, dev_idx, feat_idx, Some(&target.device.unit_id), &patched, || {
+                let sample = read_dpi_sample(tr, dev_idx, &snap.features, dpi.feature_id, TIMEOUT)?;
+                verify_active(tr, &snap, &target, TIMEOUT)?;
+                Ok(sample)
+            }, || verify_onboard_target(tr, &snap, &target.device, TIMEOUT))?;
+            let completed = format!("{hz} Hz をオンボードに保存済みです");
             if changed {
-                let reload = onboard::reload_active_profile(tr, dev_idx, f.index, profile.sector);
+                let reload = verify_onboard_target(tr, &snap, &target.device, TIMEOUT)
+                    .and_then(|()| onboard::reload_active_profile(tr, dev_idx, feat_idx, profile.sector));
                 // Rate verification and DPI recovery are independent after a verified flash write.
-                let rate = verify_live_rate(tr, dev_idx, &snap.features, info.feature_id, hz);
-                let restored = self.restore_profile_dpi(&snap, profile.sector, previous);
+                let live_rate = verify_live_rate(tr, dev_idx, &snap.features, rate.feature_id, hz);
+                let restored = self.restore_profile_dpi(&snap, &target, previous);
                 let mut errors = Vec::new();
                 if let Err(error) = reload { errors.push(format!("再適用失敗: {error}")); }
-                if let Err(error) = rate { errors.push(format!("動作中のレート検証失敗: {error}")); }
+                if let Err(error) = live_rate { errors.push(format!("動作中のレート検証失敗: {error}")); }
                 if let Err(error) = restored { errors.push(format!("DPI 復元失敗: {error}")); }
                 if !errors.is_empty() {
-                    return Err(Error::Other(errors.join("。")).after(format!("{hz} Hz をオンボードに保存済みです")));
+                    return Err(Error::Other(errors.join("。")).after(&completed));
                 }
             } else {
-                verify_live_rate(tr, dev_idx, &snap.features, info.feature_id, hz)?;
+                verify_live_rate(tr, dev_idx, &snap.features, rate.feature_id, hz)?;
             }
             snap.report_rate.as_mut().expect("rate feature was checked").current_hz = hz;
-            return self.refresh_after_profile_change(
-                snap, profile.sector, previous, &format!("{hz} Hz をオンボードに保存済みです"),
-            );
+            return self.refresh_after_profile_change(snap, profile.sector, &patched, previous, &completed);
         }
-        let feature = snap.features.get(&info.feature_id).ok_or(Error::Unsupported(info.feature_id))?;
-        if info.feature_id == feature::EXTENDED_REPORT_RATE {
+
+        let feature = snap.features.get(&rate.feature_id).ok_or(Error::Unsupported(rate.feature_id))?;
+        verify_active(tr, &snap, &target, TIMEOUT)?;
+        verify_feature_index(tr, dev_idx, rate.feature_id, feature.index, TIMEOUT)?;
+        if rate.feature_id == feature::EXTENDED_REPORT_RATE {
             let rate_index = EXTENDED_RATES.iter().position(|&value| value == hz)
                 .ok_or_else(|| Error::Other(format!("未対応のポーリングレート: {hz} Hz")))? as u8;
-            tr.request20(dev_idx, feature.index, 3, &[rate_index], TIMEOUT)?;
+            tr.request20(dev_idx, feature.index, 3, &[rate_index], TIMEOUT, 0)?;
         } else {
             let period_ms = report_rate_period_ms(hz)?;
-            tr.request20(dev_idx, feature.index, 2, &[period_ms], TIMEOUT)?;
+            tr.request20(dev_idx, feature.index, 2, &[period_ms], TIMEOUT, 0)?;
         }
-        verify_live_rate(tr, dev_idx, &snap.features, info.feature_id, hz)?;
-
+        verify_live_rate(tr, dev_idx, &snap.features, rate.feature_id, hz)?;
         snap.warnings.clear();
-        snap.dpi = read_dpi(tr, dev_idx, &snap.features, &mut snap.warnings);
+        snap.dpi = read_dpi(tr, dev_idx, &snap.features, snap.dpi.as_ref(), &mut snap.warnings);
         snap.report_rate.as_mut().expect("rate feature was checked").current_hz = hz;
         self.last_connected = Some(snap.clone());
         Ok(snap)
     }
 
-    pub fn set_active_profile(&mut self, sector: u16) -> Result<MouseSnapshot> {
-        let (tr, mut snap) = self.connected_target()?;
+    pub fn set_active_profile(&mut self, expected: &WriteTarget, slot: u8, sector: u16) -> Result<MouseSnapshot> {
+        let (tr, mut snap, target) = self.writable_target(Some(expected))?;
         let dev_idx = snap.device_index;
-        let feat_idx = snap
-            .features
-            .get(&feature::ONBOARD_PROFILES)
-            .map(|f| f.index)
-            .ok_or(Error::Unsupported(feature::ONBOARD_PROFILES))?;
+        let feat_idx = onboard_feature_index(&snap)?;
+        let info = writable_board(tr, &snap)?;
 
-        onboard::set_active_profile(tr, dev_idx, feat_idx, sector)?;
-
-        snap.warnings.clear();
-        snap.dpi = read_dpi(tr, dev_idx, &snap.features, &mut snap.warnings);
-        snap.report_rate = read_report_rate(tr, dev_idx, &snap.features, &mut snap.warnings);
-        snap.onboard = Some(onboard::read_snapshot(tr, dev_idx, feat_idx)?);
+        let (directory, profile) = onboard::set_active_profile(tr, dev_idx, feat_idx, &info, slot, sector, target.active, || {
+            verify_onboard_target(tr, &snap, &target.device, TIMEOUT)
+        })?;
+        let ob = snap.onboard.as_mut().expect("onboard feature was checked");
+        ob.replace_verified_directory(&directory)?;
+        if let Some(entry) = ob.profiles.iter_mut().find(|p| p.sector == sector) {
+            *entry = profile;
+        }
+        ob.refresh_live(tr, dev_idx, feat_idx)?;
+        if (ob.mode, ob.active_sector) != (1, sector) {
+            return Err(target_changed());
+        }
+        refresh_values(tr, &mut snap);
         self.last_connected = Some(snap.clone());
         Ok(snap)
     }
 
-    pub fn set_onboard_mode(&mut self, host_mode: bool) -> Result<MouseSnapshot> {
-        let (tr, mut snap) = self.connected_target()?;
+    pub fn set_onboard_mode(&mut self, expected: &WriteTarget, host_mode: bool) -> Result<MouseSnapshot> {
+        let (tr, mut snap, target) = self.writable_target(Some(expected))?;
         let dev_idx = snap.device_index;
-        let feat_idx = snap
-            .features
-            .get(&feature::ONBOARD_PROFILES)
-            .map(|f| f.index)
-            .ok_or(Error::Unsupported(feature::ONBOARD_PROFILES))?;
-
+        let feat_idx = onboard_feature_index(&snap)?;
+        writable_board(tr, &snap)?;
+        verify_active(tr, &snap, &target, TIMEOUT)?;
         onboard::set_mode(tr, dev_idx, feat_idx, host_mode)?;
 
-        snap.warnings.clear();
-        snap.dpi = read_dpi(tr, dev_idx, &snap.features, &mut snap.warnings);
-        snap.report_rate = read_report_rate(tr, dev_idx, &snap.features, &mut snap.warnings);
-        snap.onboard = Some(onboard::read_snapshot(tr, dev_idx, feat_idx)?);
+        snap.onboard = Some(onboard::refresh_snapshot(tr, dev_idx, feat_idx, snap.onboard.take(), ProfileRead::Directory)?);
+        refresh_values(tr, &mut snap);
         self.last_connected = Some(snap.clone());
         Ok(snap)
     }
 
-    pub fn set_slot_enabled(&mut self, slot: u8, enabled: bool) -> Result<MouseSnapshot> {
-        let (tr, mut snap) = self.connected_target()?;
+    pub fn set_slot_enabled(&mut self, expected: &WriteTarget, slot: u8, sector: u16, enabled: bool) -> Result<MouseSnapshot> {
+        let (tr, mut snap, target) = self.writable_target(Some(expected))?;
         let dev_idx = snap.device_index;
-        let feat_idx = snap
-            .features
-            .get(&feature::ONBOARD_PROFILES)
-            .map(|f| f.index)
-            .ok_or(Error::Unsupported(feature::ONBOARD_PROFILES))?;
+        let feat_idx = onboard_feature_index(&snap)?;
+        writable_board(tr, &snap)?;
+        let directory = onboard::set_slot_enabled(tr, dev_idx, feat_idx, &target.device.unit_id, slot, sector, enabled, || {
+            verify_active(tr, &snap, &target, TIMEOUT)
+        })?;
 
-        onboard::set_slot_enabled(tr, dev_idx, feat_idx, snap.unit_id.as_deref(), slot, enabled)?;
-
-        snap.onboard = Some(onboard::read_snapshot(tr, dev_idx, feat_idx)
-            .map_err(|e| e.after("スロットの有効状態は保存済みです"))?);
+        let ob = snap.onboard.as_mut().expect("onboard feature was checked");
+        ob.update_verified_directory(&directory).map_err(|e| e.after("スロットの有効状態は保存済みです"))?;
         self.last_connected = Some(snap.clone());
         Ok(snap)
     }
 
     pub fn save_profile_edit(
         &mut self,
+        target: &DeviceTarget,
+        revision: ProfileRevision,
         edit: ProfileEdit,
     ) -> Result<(MouseSnapshot, onboard::ProfileEditOutcome, Option<u16>)> {
         let (tr, mut snap) = self.connected_target()?;
+        verify_onboard_target(tr, &snap, target, TIMEOUT)?;
+        writable_board(tr, &snap)?;
         let dev_idx = snap.device_index;
-        let feat_idx = snap
-            .features
-            .get(&feature::ONBOARD_PROFILES)
-            .map(|f| f.index)
-            .ok_or(Error::Unsupported(feature::ONBOARD_PROFILES))?;
+        let feat_idx = onboard_feature_index(&snap)?;
         let dpi = snap.dpi.as_ref().ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
+        let original_active = onboard::read_active_profile(tr, dev_idx, feat_idx)?;
         let previous_dpi = read_dpi_sample(tr, dev_idx, &snap.features, dpi.feature_id, TIMEOUT)?;
         let mut outcome = onboard::apply_profile_edit(
-            tr, dev_idx, feat_idx, snap.unit_id.as_deref(), &edit, &dpi.supported,
+            tr, dev_idx, feat_idx, Some(&target.unit_id), &edit, &dpi.supported, revision,
+            || verify_onboard_target(tr, &snap, target, TIMEOUT),
         )?;
+        let active_target = WriteTarget { device: target.clone(), active: (1, outcome.sector) };
         if edit.leds.is_some() && outcome.reload_attempted {
             if let Some(f) = snap.features.get(&feature::COLOR_LED_EFFECTS) {
-                if let Err(error) = onboard::release_led_sw_control(tr, dev_idx, f.index) {
+                let switched = verify_active(tr, &snap, &active_target, TIMEOUT)
+                    .and_then(|()| verify_feature_index(tr, dev_idx, feature::COLOR_LED_EFFECTS, f.index, TIMEOUT))
+                    .and_then(|()| onboard::release_led_sw_control(tr, dev_idx, f.index));
+                if let Err(error) = switched {
                     outcome.record_followup_error(format!("LED 制御切替失敗: {error}"));
                 }
             }
         }
-        let preserve = (outcome.reload_attempted && outcome.changed_default_dpi.is_none()).then_some(previous_dpi.x);
-        snap.warnings.clear();
+        let preserve = (outcome.reload_attempted && outcome.changed_default_dpi.is_none()
+            && original_active == active_target.active).then_some(previous_dpi.x);
         if preserve.is_some() {
-            if let Err(error) = write_dpi_sample(tr, dev_idx, &snap.features, dpi.feature_id, previous_dpi, TIMEOUT) {
-                snap.warnings.push(format!("編集中の DPI を復元できませんでした: {error}"));
+            let restored = verify_active(tr, &snap, &active_target, TIMEOUT).and_then(|()|
+                write_dpi_sample(tr, dev_idx, &snap.features, dpi.feature_id, previous_dpi, TIMEOUT));
+            if let Err(error) = restored {
+                outcome.record_followup_error(format!("編集中の DPI を復元できませんでした: {error}"));
             }
         }
-        snap.dpi = read_dpi(tr, dev_idx, &snap.features, &mut snap.warnings);
-        snap.report_rate = read_report_rate(tr, dev_idx, &snap.features, &mut snap.warnings);
-        match onboard::read_snapshot(tr, dev_idx, feat_idx) {
-            Ok(ob) => snap.onboard = Some(ob),
-            Err(error) => {
-                snap.onboard = None;
-                outcome.record_followup_error(format!("保存後のプロファイル一覧を更新できませんでした: {error}"));
+        refresh_values(tr, &mut snap);
+        let mut ob = snap.onboard.take();
+        let refreshed: Result<Option<OnboardSnapshot>> = (|| {
+            if let (Some(directory), Some(state)) = (outcome.directory.as_ref(), ob.as_mut()) {
+                state.update_verified_directory(directory)?;
+                state.update_verified_profile(outcome.sector, &outcome.profile);
+                let active = (state.mode, state.active_sector);
+                state.refresh_live(tr, dev_idx, feat_idx)?;
+                if active == (state.mode, state.active_sector) {
+                    return Ok(ob);
+                }
             }
+            // A failed directory write or a concurrent profile switch invalidates cached entries.
+            let mut state = onboard::refresh_snapshot(tr, dev_idx, feat_idx, ob, ProfileRead::Directory)?;
+            state.update_verified_profile(outcome.sector, &outcome.profile);
+            Ok(Some(state))
+        })();
+        match refreshed {
+            Ok(ob) => snap.onboard = ob,
+            Err(error) => outcome.record_followup_error(format!("保存後のプロファイル一覧を更新できませんでした: {error}")),
         }
+        let preserve = preserve.filter(|_| snap.onboard.as_ref().is_some_and(|ob|
+            (ob.mode, ob.active_sector) == active_target.active));
         self.last_connected = Some(snap.clone());
         Ok((snap, outcome, preserve))
     }
 
-    pub fn set_simple_rgb(&mut self, effect: LedEffect) -> Result<MouseSnapshot> {
-        let (tr, snap) = self.connected_target()?;
+    pub fn set_simple_rgb(&mut self, expected: &WriteTarget, effect: LedEffect) -> Result<MouseSnapshot> {
+        let (tr, snap, target) = self.writable_target(Some(expected))?;
         let dev_idx = snap.device_index;
         let feat_idx = onboard_feature_index(&snap)?;
-        let profile = onboard::ActiveProfileSector::read(tr, dev_idx, feat_idx)?;
+        let info = writable_board(tr, &snap)?;
+        let profile = onboard::ActiveProfileSector::read(tr, dev_idx, feat_idx, &info, target.active)?;
         let patched = profile.patch_rgb(effect)?;
         let dpi = snap.dpi.as_ref().ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
-        let (_, previous) = profile.save(tr, dev_idx, feat_idx, snap.unit_id.as_deref(), &patched, || {
-            read_dpi_sample(tr, dev_idx, &snap.features, dpi.feature_id, TIMEOUT)
-        })?;
-        let reload = onboard::reload_active_profile(tr, dev_idx, feat_idx, profile.sector);
-        let led = snap.features.get(&feature::COLOR_LED_EFFECTS)
-            .map(|f| onboard::release_led_sw_control(tr, dev_idx, f.index)).transpose();
-        let restored = self.restore_profile_dpi(&snap, profile.sector, previous);
+        let (_, previous) = profile.save(tr, dev_idx, feat_idx, Some(&target.device.unit_id), &patched, || {
+            let sample = read_dpi_sample(tr, dev_idx, &snap.features, dpi.feature_id, TIMEOUT)?;
+            verify_active(tr, &snap, &target, TIMEOUT)?;
+            Ok(sample)
+        }, || verify_onboard_target(tr, &snap, &target.device, TIMEOUT))?;
+        let reload = verify_onboard_target(tr, &snap, &target.device, TIMEOUT)
+            .and_then(|()| onboard::reload_active_profile(tr, dev_idx, feat_idx, profile.sector));
+        let led = snap.features.get(&feature::COLOR_LED_EFFECTS).map(|f| {
+            verify_active(tr, &snap, &target, TIMEOUT)?;
+            verify_feature_index(tr, dev_idx, feature::COLOR_LED_EFFECTS, f.index, TIMEOUT)?;
+            onboard::release_led_sw_control(tr, dev_idx, f.index)
+        }).transpose();
+        let restored = self.restore_profile_dpi(&snap, &target, previous);
         let mut errors = Vec::new();
         if let Err(error) = reload { errors.push(format!("再適用失敗: {error}")); }
         if let Err(error) = led { errors.push(format!("LED 制御切替失敗: {error}")); }
@@ -654,40 +930,40 @@ impl MouseManager {
         if !errors.is_empty() {
             return Err(Error::Other(errors.join("。")).after(completed));
         }
-        self.refresh_after_profile_change(snap, profile.sector, previous, completed)
+        self.refresh_after_profile_change(snap, profile.sector, &patched, previous, completed)
     }
 
     pub fn save_current_dpi_to_onboard(
-        &mut self, scope: &DpiScope, dpi: u16, preview: &onboard::DefaultDpiChange,
+        &mut self, expected: &WriteTarget, scope: &DpiScope, dpi: u16, preview: &onboard::DefaultDpiChange,
     ) -> Result<MouseSnapshot> {
-        let (tr, snap) = self.connected_target()?;
+        let (tr, snap, target) = self.writable_target(Some(expected))?;
         let dev_idx = snap.device_index;
         let feat_idx = onboard_feature_index(&snap)?;
         let info = snap.dpi.as_ref().ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
         let dpi_feature_id = info.feature_id;
         onboard::validate_profile_dpis(&[Some(dpi), None, None, None, None], 0, &info.supported)?;
-        let profile = onboard::ActiveProfileSector::read(tr, dev_idx, feat_idx)?;
-        let unit = read_unit_id(tr, &snap, TIMEOUT)?;
+        let board = writable_board(tr, &snap)?;
+        let profile = onboard::ActiveProfileSector::read(tr, dev_idx, feat_idx, &board, target.active)?;
+        let unit = &target.device.unit_id;
         let changed_target = || Error::Other("確認画面を開いた後にマウス、プロファイル、または現在のDPIが変わりました。再度確認してください".into());
-        if DpiScope::new(&unit, 1, profile.sector).as_ref() != Some(scope)
+        if DpiScope::new(unit, 1, profile.sector).as_ref() != Some(scope)
             || profile.default_dpi_change(dpi)? != *preview
         {
             return Err(changed_target());
         }
 
         let patched = profile.patch_default_dpi(dpi)?;
-        let (_, live) = profile.save(tr, dev_idx, feat_idx, Some(&unit), &patched, || {
-            if read_unit_id(tr, &snap, TIMEOUT)? != unit {
-                return Err(changed_target());
-            }
+        let (_, live) = profile.save(tr, dev_idx, feat_idx, Some(unit), &patched, || {
             let live = read_dpi_sample(tr, dev_idx, &snap.features, dpi_feature_id, TIMEOUT)?;
             if live.x != dpi {
                 return Err(changed_target());
             }
+            verify_active(tr, &snap, &target, TIMEOUT)?;
             Ok(live)
-        })?;
-        let reload = onboard::reload_active_profile(tr, dev_idx, feat_idx, profile.sector);
-        let restore = self.restore_profile_dpi(&snap, profile.sector, live);
+        }, || verify_onboard_target(tr, &snap, &target.device, TIMEOUT))?;
+        let reload = verify_onboard_target(tr, &snap, &target.device, TIMEOUT)
+            .and_then(|()| onboard::reload_active_profile(tr, dev_idx, feat_idx, profile.sector));
+        let restore = self.restore_profile_dpi(&snap, &target, live);
         let completed = format!("オンボード初期値は {dpi} DPI に保存済みです");
         match (reload, restore) {
             (Ok(()), Ok(_)) => {}
@@ -696,13 +972,13 @@ impl MouseManager {
             (Err(reload), Err(restore)) => return Err(Error::Other(format!("再適用失敗: {reload}。DPI 復元失敗: {restore}")).after(&completed)),
         }
 
-        let mut snap = self.refresh_after_profile_change(snap, profile.sector, live, &completed)?;
+        let mut snap = self.refresh_after_profile_change(snap, profile.sector, &patched, live, &completed)?;
         let saved_dpi = snap.onboard.as_ref().and_then(|ob| ob.profiles.iter().find(|p| {
             p.sector == ob.active_sector && p.read_status == onboard::ProfileReadStatus::Ready
         })).and_then(|p| p.default_dpi());
         let tr = self.transports.get(&snap.transport_path).ok_or(Error::Disconnected)?;
         let active = onboard::read_active_profile(tr, dev_idx, feat_idx).map_err(|e| e.after(&completed))?;
-        let actual_unit = read_unit_id(tr, &snap, TIMEOUT).map_err(|e| e.after(&completed))?;
+        let actual_unit = read_identity(tr, &snap, TIMEOUT).map_err(|e| e.after(&completed))?.0;
         let sample = read_dpi_sample(tr, dev_idx, &snap.features, dpi_feature_id, TIMEOUT)
             .map_err(|e| e.after(&completed))?;
         verify_dpi_sample(live, sample).map_err(|e| e.after(&completed))?;
@@ -721,6 +997,7 @@ impl MouseManager {
         &mut self,
         mut snap: MouseSnapshot,
         sector: u16,
+        bytes: &[u8],
         expected: DpiSample,
         completed: &str,
     ) -> Result<MouseSnapshot> {
@@ -733,11 +1010,13 @@ impl MouseManager {
         }
         let dev_idx = snap.device_index;
         let feat_idx = onboard_feature_index(&snap)?;
-        let ob = onboard::read_snapshot(tr, dev_idx, feat_idx).map_err(|e| e.after(completed))?;
+        let ob = snap.onboard.as_mut().expect("onboard feature was checked");
+        ob.refresh_live(tr, dev_idx, feat_idx).map_err(|e| e.after(completed))?;
         if ob.mode != 1 || ob.active_sector != sector {
             return Err(Error::Other("プロファイルが切り替わりました".into()).after(completed));
         }
-        snap.onboard = Some(ob);
+        ob.update_verified_profile(sector, bytes);
+        snap.generation = self.generation;
         let dpi = snap.dpi.as_mut().expect("DPI feature was checked");
         let actual = read_dpi_sample(tr, dev_idx, &snap.features, dpi.feature_id, TIMEOUT)
             .and_then(|actual| verify_dpi_sample(expected, actual).map(|()| actual))
@@ -748,7 +1027,7 @@ impl MouseManager {
         Ok(snap)
     }
 
-    fn restore_profile_dpi(&mut self, snap: &MouseSnapshot, sector: u16, expected: DpiSample) -> Result<DpiSample> {
+    fn restore_profile_dpi(&mut self, snap: &MouseSnapshot, target: &WriteTarget, expected: DpiSample) -> Result<DpiSample> {
         let dev_idx = snap.device_index;
         let feat_idx = onboard_feature_index(snap)?;
         let dpi = snap.dpi.as_ref().ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
@@ -766,27 +1045,28 @@ impl MouseManager {
             let result = (|| {
                 let reopen = self.transports.get(&snap.transport_path).is_none_or(Transport::needs_reopen);
                 if reopen {
-                    let pair = find_hidpp_collections().into_iter().find(|p| p.long.path == snap.transport_path)
+                    let pair = find_hidpp_collections(|| start.elapsed() < deadline).into_iter().find(|p| p.long.path == snap.transport_path)
                         .ok_or(Error::Disconnected)?;
                     if let Some(old) = self.transports.remove(&snap.transport_path) {
                         old.wait_for_retired_replies();
                     }
                     let t = Transport::open(&pair.long, pair.short.as_ref(), self.events.clone())?;
-                    if Some(read_unit_id(&t, snap, PROBE_TIMEOUT)?).as_ref() != snap.unit_id.as_ref() {
-                        return Err(Error::Disconnected);
-                    }
+                    verify_device(&t, snap, &target.device, PROBE_TIMEOUT)?;
+                    self.generation += 1;
+                    self.invalidate_connection();
                     self.transports.insert(pair.long.path.clone(), t);
                     if self.enable_notifications && is_receiver(pair.long.pid, &pair.long.product) {
                         self.pending_notifications.insert(pair.long.path);
                     }
                 }
                 let tr = self.transports.get(&snap.transport_path).ok_or(Error::Disconnected)?;
-                if onboard::read_active_profile_with_timeout(tr, dev_idx, feat_idx, PROBE_TIMEOUT)? != (1, sector) {
+                if onboard::read_active_profile_with_timeout(tr, dev_idx, feat_idx, PROBE_TIMEOUT)? != target.active {
                     return Ok(None);
                 }
                 let current = read_dpi_sample(tr, dev_idx, &snap.features, dpi.feature_id, PROBE_TIMEOUT)?;
                 let verified = verify_dpi_sample(expected, current);
                 if verified.is_err() && !final_check && start.elapsed() < deadline {
+                    verify_active(tr, snap, target, PROBE_TIMEOUT)?;
                     write_dpi_sample(tr, dev_idx, &snap.features, dpi.feature_id, expected, PROBE_TIMEOUT)?;
                 }
                 Ok(Some((current, verified)))
@@ -814,6 +1094,18 @@ impl MouseManager {
     }
 }
 
+fn refresh_receiver_notifications(
+    tr: &Transport,
+    path: &str,
+    budget: &Arc<ReadBudget>,
+    pending: &mut HashSet<String>,
+    errors: &mut HashMap<String, String>,
+) {
+    if pending.remove(path) || errors.contains_key(path) {
+        record_notification_result(errors, path, tr.with_read_budget(budget, || ensure_receiver_notifications(tr)));
+    }
+}
+
 fn record_notification_result(errors: &mut HashMap<String, String>, path: &str, result: Result<()>) {
     match result {
         Ok(()) => { errors.remove(path); }
@@ -821,9 +1113,7 @@ fn record_notification_result(errors: &mut HashMap<String, String>, path: &str, 
             let warning = format!("レシーバー通知設定エラー: {error}");
             if errors.get(path) != Some(&warning) {
                 let logged = (|| -> std::io::Result<()> {
-                    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
-                        .unwrap_or_else(|| std::path::PathBuf::from("."));
-                    let dir = base.join("GProTray");
+                    let dir = crate::dpi_restore::settings_directory()?;
                     std::fs::create_dir_all(&dir)?;
                     let mut log = std::fs::OpenOptions::new().create(true).append(true)
                         .open(dir.join("receiver.log"))?;
@@ -867,9 +1157,73 @@ fn onboard_feature_index(snap: &MouseSnapshot) -> Result<u8> {
         .ok_or(Error::Unsupported(feature::ONBOARD_PROFILES))
 }
 
-fn read_unit_id(tr: &Transport, snap: &MouseSnapshot, timeout: Duration) -> Result<String> {
-    let f = snap.features.get(&feature::DEVICE_INFO).ok_or(Error::Unsupported(feature::DEVICE_INFO))?;
-    tr.request20(snap.device_index, f.index, 0, &[], timeout).map(|r| format_unit_id(&r))
+fn verify_feature_index(
+    tr: &Transport, dev: u8, feature: u16, index: u8, timeout: Duration,
+) -> Result<()> {
+    let actual = tr.request20(dev, 0, 0, &feature.to_be_bytes(), timeout, 1)?[0];
+    if actual != index || actual == 0 {
+        return Err(target_changed());
+    }
+    Ok(())
+}
+
+fn read_root_identity(tr: &Transport, dev: u8, timeout: Duration) -> Result<(u8, String, Vec<u16>)> {
+    let index = tr.request20(dev, 0, 0, &feature::DEVICE_INFO.to_be_bytes(), timeout, 1)?[0];
+    if index == 0 {
+        return Err(Error::Unsupported(feature::DEVICE_INFO));
+    }
+    let data = tr.request20(dev, index, 0, &[], timeout, 13)?;
+    if !valid_model_ids(&data) || data[0] > MAX_FIRMWARE_ENTITIES {
+        return Err(Error::Other("機器識別情報が不正です".into()));
+    }
+    Ok((index, format_unit_id(&data), parse_model_ids(&data)))
+}
+
+fn read_identity(tr: &Transport, snap: &MouseSnapshot, timeout: Duration) -> Result<(String, Vec<u16>)> {
+    let (index, unit, models) = read_root_identity(tr, snap.device_index, timeout)?;
+    if snap.features.get(&feature::DEVICE_INFO).is_none_or(|f| f.index != index) {
+        return Err(target_changed());
+    }
+    Ok((unit, models))
+}
+
+fn verify_device(tr: &Transport, snap: &MouseSnapshot, target: &DeviceTarget, timeout: Duration) -> Result<()> {
+    if snap.device_target().as_ref() != Some(target) {
+        return Err(target_changed());
+    }
+    let (unit, models) = read_identity(tr, snap, timeout)?;
+    if unit != target.unit_id || snap.model_ids != models
+        || !supported_model(snap.device_index, snap.receiver_pid, &models)
+    {
+        return Err(target_changed());
+    }
+    Ok(())
+}
+
+fn verify_onboard_target(tr: &Transport, snap: &MouseSnapshot, target: &DeviceTarget, timeout: Duration) -> Result<()> {
+    verify_device(tr, snap, target, timeout)?;
+    verify_feature_index(tr, snap.device_index, feature::ONBOARD_PROFILES, onboard_feature_index(snap)?, timeout)
+}
+
+fn verify_active(tr: &Transport, snap: &MouseSnapshot, target: &WriteTarget, timeout: Duration) -> Result<()> {
+    verify_onboard_target(tr, snap, &target.device, timeout)?;
+    let index = onboard_feature_index(snap)?;
+    if onboard::read_active_profile_with_timeout(tr, snap.device_index, index, timeout)? != target.active
+    {
+        return Err(target_changed());
+    }
+    Ok(())
+}
+
+fn writable_board(tr: &Transport, snap: &MouseSnapshot) -> Result<OnboardInfo> {
+    let index = onboard_feature_index(snap)?;
+    verify_feature_index(tr, snap.device_index, feature::ONBOARD_PROFILES, index, TIMEOUT)?;
+    let info = onboard::read_info(tr, snap.device_index, index)?;
+    info.check_write_format()?;
+    if snap.onboard.as_ref().is_none_or(|ob| ob.info != info) {
+        return Err(target_changed());
+    }
+    Ok(info)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -900,7 +1254,7 @@ fn read_dpi_sample(
     let data = if extended {
         tr.request20_long(dev_idx, feature.index, function, &[0], timeout)?
     } else {
-        tr.request20(dev_idx, feature.index, function, &[0], timeout)?
+        tr.request20(dev_idx, feature.index, function, &[0], timeout, 3)?
     };
     parse_dpi_sample(&data, extended)
 }
@@ -926,12 +1280,13 @@ fn write_dpi_sample(
     expected: DpiSample, timeout: Duration,
 ) -> Result<DpiSample> {
     let feature = features.get(&feature_id).ok_or(Error::Unsupported(feature_id))?;
+    verify_feature_index(tr, dev_idx, feature_id, feature.index, timeout)?;
     let [hi, lo] = expected.x.to_be_bytes();
     if feature_id == feature::EXTENDED_DPI {
         let [yh, yl] = expected.y.unwrap_or(0).to_be_bytes();
-        tr.request20(dev_idx, feature.index, 6, &[0, hi, lo, yh, yl, expected.lod], timeout)?;
+        tr.request20(dev_idx, feature.index, 6, &[0, hi, lo, yh, yl, expected.lod], timeout, 0)?;
     } else {
-        tr.request20(dev_idx, feature.index, 3, &[0, hi, lo], timeout)?;
+        tr.request20(dev_idx, feature.index, 3, &[0, hi, lo], timeout, 0)?;
     }
     let actual = read_dpi_sample(tr, dev_idx, features, feature_id, timeout)?;
     verify_dpi_sample(expected, actual)?;
@@ -940,6 +1295,7 @@ fn write_dpi_sample(
 
 fn write_dpi_verified(
     tr: &Transport, dev_idx: u8, features: &BTreeMap<u16, FeatureEntry>, feature_id: u16, dpi: u16,
+    check_target: impl FnOnce() -> Result<()>,
 ) -> Result<DpiSample> {
     let mut expected = if feature_id == feature::EXTENDED_DPI {
         let mut sample = read_dpi_sample(tr, dev_idx, features, feature_id, TIMEOUT)?;
@@ -949,6 +1305,7 @@ fn write_dpi_verified(
         DpiSample { x: dpi, y: None, lod: 0 }
     };
     expected.x = dpi;
+    check_target()?;
     write_dpi_sample(tr, dev_idx, features, feature_id, expected, TIMEOUT)
 }
 
@@ -957,10 +1314,10 @@ fn verify_live_rate(
 ) -> Result<()> {
     let f = features.get(&feature_id).ok_or(Error::Unsupported(feature_id))?;
     let actual = if feature_id == feature::EXTENDED_REPORT_RATE {
-        let rb = tr.request20(dev_idx, f.index, 2, &[], TIMEOUT)?;
+        let rb = tr.request20(dev_idx, f.index, 2, &[], TIMEOUT, 1)?;
         EXTENDED_RATES.get(usize::from(rb[0])).copied().unwrap_or(0)
     } else {
-        let rb = tr.request20(dev_idx, f.index, 1, &[], TIMEOUT)?;
+        let rb = tr.request20(dev_idx, f.index, 1, &[], TIMEOUT, 1)?;
         1000u32.checked_div(u32::from(rb[0])).unwrap_or(0)
     };
     if actual != hz {
@@ -998,6 +1355,13 @@ fn receiver_probe_order(paired: &HashMap<u8, (u16, String)>) -> Vec<u8> {
     slots
 }
 
+fn read_receiver_slot_wpid(tr: &Transport, index: u8) -> Option<u16> {
+    let slot = index.checked_sub(1).filter(|&slot| slot < 6)?;
+    let data = tr.register10(0x83, 0xB5, [0x20 + slot, 0, 0], PROBE_TIMEOUT).ok()?;
+    let wpid = be16(data[3], data[4]);
+    (wpid != 0 && wpid != 0xffff).then_some(wpid)
+}
+
 /// Reads pairing hints without assuming that slot numbers are contiguous.
 fn read_receiver_paired_slots(tr: &Transport) -> HashMap<u8, (u16, String)> {
     let mut out = HashMap::new();
@@ -1007,13 +1371,9 @@ fn read_receiver_paired_slots(tr: &Transport) -> HashMap<u8, (u16, String)> {
         return out;
     }
     for slot in 0..6 {
-        let wpid = match tr.register10(0x83, 0xB5, [0x20 + slot, 0, 0], PROBE_TIMEOUT) {
-            Ok(r) if r.len() >= 5 => be16(r[3], r[4]),
-            _ => continue,
-        };
-        if wpid == 0 || wpid == 0xFFFF {
+        let Some(wpid) = read_receiver_slot_wpid(tr, slot + 1) else {
             continue;
-        }
+        };
         let name = match tr.register10(0x83, 0xB5, [0x40 + slot, 0, 0], PROBE_TIMEOUT) {
             Ok(r) if r.len() >= 2 => {
                 let nlen = usize::from(r[1]).min(r.len() - 2);
@@ -1052,94 +1412,42 @@ fn read_connected_device(
         ..Default::default()
     };
 
-    // 0x0001 FeatureSet
-    if let Ok(r) = tr.request20(idx, 0x00, 0, &feature::FEATURE_SET.to_be_bytes(), TIMEOUT) {
-        let fset_idx = r[0];
-        if fset_idx != 0 {
-            snap.features.insert(
-                feature::ROOT,
-                FeatureEntry {
-                    id: feature::ROOT,
-                    index: 0,
-                    flags: 0,
-                    version: 0,
-                },
-            );
-            if let Ok(cnt) = tr.request20(idx, fset_idx, 0, &[], TIMEOUT) {
-                for i in 1..=cnt[0] {
-                    match tr.request20(idx, fset_idx, 1, &[i], TIMEOUT) {
-                        Ok(fr) => {
-                            let fid = be16(fr[0], fr[1]);
-                            snap.features.insert(
-                                fid,
-                                FeatureEntry {
-                                    id: fid,
-                                    index: i,
-                                    flags: fr[2],
-                                    version: fr[3],
-                                },
-                            );
-                        }
-                        Err(error @ (Error::Timeout | Error::Disconnected | Error::Io(_))) => {
-                            snap.warnings.push(format!("FeatureSet の取得を中断しました: {error}"));
-                            break;
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
-        }
+    match read_features(tr, idx, &mut snap.features) {
+        Ok(()) => snap.discovery_complete = true,
+        Err(error) => snap.warnings.push(format!("FeatureSet の取得を中断しました: {error}")),
     }
 
-    // 0x0005 DeviceName
     if let Some(f) = snap.features.get(&feature::DEVICE_NAME) {
-        if let Ok(r0) = tr.request20(idx, f.index, 0, &[], TIMEOUT) {
-            let len = usize::from(r0[0]);
-            let mut bytes = Vec::with_capacity(len);
-            while bytes.len() < len {
-                match tr.request20(idx, f.index, 1, &[bytes.len() as u8], TIMEOUT) {
-                    Ok(chunk) => {
-                        let take = (len - bytes.len()).min(chunk.len());
-                        if take == 0 {
-                            break;
-                        }
-                        bytes.extend_from_slice(&chunk[..take]);
-                    }
-                    Err(_) => break,
-                }
+        match read_device_name(tr, idx, f.index) {
+            Ok(name) if !name.is_empty() => {
+                snap.name = name.clone();
+                snap.firmware_name = Some(name);
             }
-            let fw_name = String::from_utf8_lossy(&bytes)
-                .trim_end_matches('\0')
-                .trim()
-                .to_string();
-            if !fw_name.is_empty() {
-                snap.firmware_name = Some(fw_name.clone());
-                snap.name = fw_name;
-            }
+            Ok(_) => {}
+            Err(error) => snap.warnings.push(format!("機器名の取得を中断しました: {error}")),
         }
     }
 
-    // 0x0003 DeviceInfo
     if let Some(f) = snap.features.get(&feature::DEVICE_INFO) {
-        if let Ok(r0) = tr.request20(idx, f.index, 0, &[], TIMEOUT) {
-            let entity_count = r0[0];
-            snap.unit_id = Some(format_unit_id(&r0));
-            snap.model_ids = parse_model_ids(&r0);
-            for ei in 0..entity_count {
-                if let Ok(rf) = tr.request20(idx, f.index, 1, &[ei], TIMEOUT) {
-                    // Type 0 = main application firmware (e.g. MPM)
-                    if rf[0] == 0 {
-                        let prefix = String::from_utf8_lossy(&rf[1..4])
-                            .trim_end_matches('\0')
-                            .to_string();
-                        snap.firmware_version = Some(format!(
-                            "{} {:02x}.{:02x}.{:02x}{:02x} (build {:02x}{:02x})",
-                            prefix, rf[4], rf[5], rf[6], rf[7], rf[8], rf[9]
-                        ));
-                        break;
+        match tr.request20(idx, f.index, 0, &[], TIMEOUT, 13) {
+            Ok(info) => {
+                snap.unit_id = Some(format_unit_id(&info));
+                snap.model_ids = parse_model_ids(&info);
+                if !valid_model_ids(&info) || paired_hint.is_some_and(|(pid, _)| {
+                    *pid != 0 && !snap.model_ids.is_empty() && !snap.model_ids.contains(pid)
+                }) {
+                    snap.discovery_complete = false;
+                    snap.warnings.push("機器のモデル情報が一致しません".into());
+                }
+                match read_firmware(tr, idx, f.index, info[0]) {
+                    Ok(firmware) => snap.firmware_version = firmware,
+                    Err(error) => {
+                        snap.discovery_complete = false;
+                        snap.warnings.push(format!("ファームウェア情報の取得を中断しました: {error}"));
                     }
                 }
             }
+            Err(error) => snap.warnings.push(format!("機器情報の取得を中断しました: {error}")),
         }
     }
 
@@ -1156,27 +1464,107 @@ fn read_connected_device(
         snap.name = mkt.to_string();
     }
 
-    // DPI: 0x2202 or 0x2201
-    snap.dpi = read_dpi(tr, idx, &snap.features, &mut snap.warnings);
+    snap
+}
 
-    // Report rate: 0x8061 or 0x8060
-    snap.report_rate = read_report_rate(tr, idx, &snap.features, &mut snap.warnings);
+fn check_count(count: u8, max: u8, label: &str) -> Result<()> {
+    if count > max {
+        return Err(Error::Other(format!("{label} の件数が範囲外です ({count})")));
+    }
+    Ok(())
+}
 
-    // Onboard profiles: 0x8100 (read-only)
-    if let Some(f) = snap.features.get(&feature::ONBOARD_PROFILES) {
-        match onboard::read_snapshot(tr, idx, f.index) {
-            Ok(ob) => snap.onboard = Some(ob),
-            Err(e) => snap.warnings.push(format!("オンボード情報取得エラー: {e}")),
+fn read_features(tr: &Transport, idx: u8, features: &mut BTreeMap<u16, FeatureEntry>) -> Result<()> {
+    let fset_idx = tr.request20(idx, 0, 0, &feature::FEATURE_SET.to_be_bytes(), TIMEOUT, 1)?[0];
+    if fset_idx == 0 {
+        return Err(Error::Unsupported(feature::FEATURE_SET));
+    }
+    let count = tr.request20(idx, fset_idx, 0, &[], TIMEOUT, 1)?[0];
+    check_count(count, MAX_FEATURES, "FeatureSet")?;
+    features.insert(feature::ROOT, FeatureEntry { id: feature::ROOT, index: 0, flags: 0, version: 0 });
+    for index in 1..=count {
+        let data = tr.request20(idx, fset_idx, 1, &[index], TIMEOUT, 4)?;
+        let id = be16(data[0], data[1]);
+        if features.insert(id, FeatureEntry { id, index, flags: data[2], version: data[3] }).is_some() {
+            return Err(Error::Other("FeatureSet の機能 ID が重複しています".into()));
         }
     }
+    if features.get(&feature::FEATURE_SET).is_none_or(|f| f.index != fset_idx) {
+        return Err(Error::Other("FeatureSet の索引が一致しません".into()));
+    }
+    Ok(())
+}
 
-    snap
+fn read_device_name(tr: &Transport, idx: u8, index: u8) -> Result<String> {
+    let len = usize::from(tr.request20(idx, index, 0, &[], TIMEOUT, 1)?[0]);
+    check_count(len as u8, MAX_DEVICE_NAME_BYTES as u8, "機器名")?;
+    let mut bytes = Vec::with_capacity(len);
+    while bytes.len() < len {
+        let remaining = len - bytes.len();
+        let chunk = tr.request20(idx, index, 1, &[bytes.len() as u8], TIMEOUT, 1)?;
+        bytes.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+    }
+    Ok(String::from_utf8_lossy(&bytes).trim_end_matches('\0').trim().to_string())
+}
+
+fn read_firmware(tr: &Transport, idx: u8, index: u8, count: u8) -> Result<Option<String>> {
+    check_count(count, MAX_FIRMWARE_ENTITIES, "ファームウェア情報")?;
+    for entity in 0..count {
+        let data = tr.request20(idx, index, 1, &[entity], TIMEOUT, 1)?;
+        if data[0] == 0 {
+            if data.len() < 10 {
+                return Err(Error::Other("ファームウェア情報の応答長が不足しています".into()));
+            }
+            let name = String::from_utf8_lossy(&data[1..4]);
+            return Ok(Some(format!(
+                "{} {:02x}.{:02x}.{:02x}{:02x} (build {:02x}{:02x})",
+                name.trim_end_matches('\0'), data[4], data[5], data[6], data[7], data[8], data[9]
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn valid_model_ids(data: &[u8]) -> bool {
+    // DeviceInfo has room for three populated two-byte transport identifiers.
+    data.len() >= 13 && data[6] & !0x0f == 0 && data[6].count_ones() <= 3
+        && parse_model_ids(data).len() == data[6].count_ones() as usize
+}
+
+fn identity_matches(snap: &MouseSnapshot, protocol: (u8, u8), index: u8, unit: &str, models: &[u16]) -> bool {
+    snap.discovery_complete && snap.protocol == Some(protocol)
+        && snap.unit_id.as_deref() == Some(unit) && snap.model_ids == models
+        && snap.features.get(&feature::DEVICE_INFO).is_some_and(|f| f.index == index)
+}
+
+fn cached_identity_matches(tr: &Transport, snap: &MouseSnapshot, protocol: (u8, u8)) -> bool {
+    read_root_identity(tr, snap.device_index, PROBE_TIMEOUT).is_ok_and(|(index, unit, models)| {
+        identity_matches(snap, protocol, index, &unit, &models)
+    })
+}
+
+fn refresh_state(tr: &Transport, snap: &mut MouseSnapshot, read: ProfileRead) {
+    refresh_values(tr, snap);
+    let idx = snap.device_index;
+    if let Some(f) = snap.features.get(&feature::ONBOARD_PROFILES) {
+        match onboard::refresh_snapshot(tr, idx, f.index, snap.onboard.take(), read) {
+            Ok(ob) => snap.onboard = Some(ob),
+            Err(error) => snap.warnings.push(format!("オンボード情報取得エラー: {error}")),
+        }
+    }
+}
+
+fn refresh_values(tr: &Transport, snap: &mut MouseSnapshot) {
+    let idx = snap.device_index;
+    snap.dpi = read_dpi(tr, idx, &snap.features, snap.dpi.as_ref(), &mut snap.warnings);
+    snap.report_rate = read_report_rate(tr, idx, &snap.features, snap.report_rate.as_ref(), &mut snap.warnings);
 }
 
 fn read_dpi(
     tr: &Transport,
     idx: u8,
     features: &BTreeMap<u16, FeatureEntry>,
+    cached: Option<&DpiInfo>,
     warnings: &mut Vec<String>,
 ) -> Option<DpiInfo> {
     if let Some(f) = features.get(&feature::EXTENDED_DPI) {
@@ -1184,17 +1572,24 @@ fn read_dpi(
             .and_then(|data| parse_dpi_sample(&data, true).map(|sample| (sample, data)));
         match current {
             Ok((sample, data)) => {
-                let supported = read_extended_dpi_list(tr, idx, f.index, 0)
-                    .and_then(|mut x| {
-                        if sample.y.is_some() {
-                            let y = read_extended_dpi_list(tr, idx, f.index, 1)?;
-                            x.retain(|dpi| y.contains(dpi));
-                        }
-                        Ok(x)
-                    }).unwrap_or_else(|error| {
-                        warnings.push(format!("拡張DPI一覧取得エラー: {error}"));
-                        Vec::new()
-                    });
+                let supported = if let Some(cached) = cached.filter(|d|
+                    d.feature_id == feature::EXTENDED_DPI && !d.supported.is_empty())
+                {
+                    cached.supported.clone()
+                } else {
+                    read_extended_dpi_list(tr, idx, f.index, 0)
+                        .and_then(|mut x| {
+                            if sample.y.is_some() {
+                                let y = read_extended_dpi_list(tr, idx, f.index, 1)?;
+                                x.retain(|dpi| y.contains(dpi));
+                            }
+                            Ok(x)
+                        })
+                        .unwrap_or_else(|error| {
+                            warnings.push(format!("拡張DPI一覧取得エラー: {error}"));
+                            Vec::new()
+                        })
+                };
                 let current = sample.x;
                 let default = Some(be16(data[3], data[4])).filter(|&d| d > 0);
                 let min = supported.iter().copied().min().unwrap_or(current);
@@ -1206,24 +1601,30 @@ fn read_dpi(
     }
 
     if let Some(f) = features.get(&feature::ADJUSTABLE_DPI) {
-        let supported = match tr.request20_long(idx, f.index, 1, &[0], TIMEOUT).and_then(|list| {
-            if list[0] != 0 {
-                return Err(Error::Other("DPI一覧のセンサー番号が一致しません".into()));
-            }
-            parse_dpi_list(&list[1..])
-        }) {
-            Ok(list) => list,
-            Err(e) => {
-                warnings.push(format!("DPI対応範囲取得エラー: {e}"));
-                Vec::new()
+        let supported = if let Some(cached) = cached.filter(|d|
+            d.feature_id == feature::ADJUSTABLE_DPI && !d.supported.is_empty())
+        {
+            cached.supported.clone()
+        } else {
+            match tr.request20_long(idx, f.index, 1, &[0], TIMEOUT).and_then(|list| {
+                if list[0] != 0 {
+                    return Err(Error::Other("DPI一覧のセンサー番号が一致しません".into()));
+                }
+                parse_dpi_list(&list[1..])
+            }) {
+                Ok(list) => list,
+                Err(e) => {
+                    warnings.push(format!("DPI対応範囲取得エラー: {e}"));
+                    Vec::new()
+                }
             }
         };
-        match tr.request20(idx, f.index, 2, &[0], TIMEOUT)
+        match tr.request20(idx, f.index, 2, &[0], TIMEOUT, 3)
             .and_then(|data| parse_dpi_sample(&data, false).map(|sample| (sample, data)))
         {
             Ok((sample, p)) => {
                 let current = sample.x;
-                let default = Some(be16(p[3], p[4])).filter(|&d| d > 0);
+                let default = p.get(3..5).map(|bytes| be16(bytes[0], bytes[1])).filter(|&dpi| dpi != 0);
                 let min = supported.iter().copied().min().unwrap_or(current);
                 let max = supported.iter().copied().max().unwrap_or(current);
                 return Some(DpiInfo {
@@ -1262,23 +1663,30 @@ fn read_report_rate(
     tr: &Transport,
     idx: u8,
     features: &BTreeMap<u16, FeatureEntry>,
+    cached: Option<&ReportRateInfo>,
     warnings: &mut Vec<String>,
 ) -> Option<ReportRateInfo> {
     if let Some(f) = features.get(&feature::EXTENDED_REPORT_RATE) {
-        let supported_hz = match tr.request20(idx, f.index, 1, &[], TIMEOUT) {
-            Ok(r) => {
-                let mask = be16(r[0], r[1]);
-                (0..EXTENDED_RATES.len())
-                    .filter(|&i| (mask >> i) & 1 == 1)
-                    .map(|i| EXTENDED_RATES[i])
-                    .collect()
-            }
-            Err(e) => {
-                warnings.push(format!("拡張ポーリングレート一覧エラー: {e}"));
-                Vec::new()
+        let supported_hz = if let Some(cached) = cached.filter(|rate|
+            rate.feature_id == feature::EXTENDED_REPORT_RATE && !rate.supported_hz.is_empty())
+        {
+            cached.supported_hz.clone()
+        } else {
+            match tr.request20(idx, f.index, 1, &[], TIMEOUT, 2) {
+                Ok(r) => {
+                    let mask = be16(r[0], r[1]);
+                    (0..EXTENDED_RATES.len())
+                        .filter(|&i| (mask >> i) & 1 == 1)
+                        .map(|i| EXTENDED_RATES[i])
+                        .collect()
+                }
+                Err(e) => {
+                    warnings.push(format!("拡張ポーリングレート一覧エラー: {e}"));
+                    Vec::new()
+                }
             }
         };
-        match tr.request20(idx, f.index, 2, &[], TIMEOUT) {
+        match tr.request20(idx, f.index, 2, &[], TIMEOUT, 1) {
             Ok(r) => {
                 let cur_idx = usize::from(r[0]);
                 let current_hz = EXTENDED_RATES.get(cur_idx).copied().unwrap_or(0);
@@ -1293,20 +1701,26 @@ fn read_report_rate(
     }
 
     if let Some(f) = features.get(&feature::REPORT_RATE) {
-        let supported_hz = match tr.request20(idx, f.index, 0, &[], TIMEOUT) {
-            Ok(r) => {
-                let mask = r[0];
-                (0..8u32)
-                    .filter(|i| (mask >> i) & 1 == 1)
-                    .map(|i| 1000 / (i + 1))
-                    .collect()
-            }
-            Err(e) => {
-                warnings.push(format!("ポーリングレート一覧エラー: {e}"));
-                Vec::new()
+        let supported_hz = if let Some(cached) = cached.filter(|rate|
+            rate.feature_id == feature::REPORT_RATE && !rate.supported_hz.is_empty())
+        {
+            cached.supported_hz.clone()
+        } else {
+            match tr.request20(idx, f.index, 0, &[], TIMEOUT, 1) {
+                Ok(r) => {
+                    let mask = r[0];
+                    (0..8u32)
+                        .filter(|i| (mask >> i) & 1 == 1)
+                        .map(|i| 1000 / (i + 1))
+                        .collect()
+                }
+                Err(e) => {
+                    warnings.push(format!("ポーリングレート一覧エラー: {e}"));
+                    Vec::new()
+                }
             }
         };
-        match tr.request20(idx, f.index, 1, &[], TIMEOUT) {
+        match tr.request20(idx, f.index, 1, &[], TIMEOUT, 1) {
             Ok(r) => {
                 let ms = u32::from(r[0]);
                 let current_hz = if ms > 0 { 1000 / ms } else { 0 };
@@ -1372,6 +1786,33 @@ mod tests {
             0x04, 0xA0, 0x68, 0x91, 0x6D, 0x00, 0x0C, 0x40, 0x79, 0xC0, 0x88, 0x00, 0x00,
         ];
         assert_eq!(parse_model_ids(&r), vec![0x4079, 0xC088]);
+    }
+
+    #[test]
+    fn checks_supported_product_ids_and_connection_generation() {
+        assert!(supported_model(2, 0xc539, &[0x4079, 0xc088]));
+        assert!(!supported_model(2, 0xc539, &[]));
+        assert!(!supported_model(2, 0xc539, &[0x4079, 0x4093]));
+        assert!(supported_model(DIRECT_INDEX, 0xc088, &[0x4079, 0xc088]));
+        assert!(!supported_model(DIRECT_INDEX, 0xc094, &[0x4079]));
+        assert!(check_count(MAX_FEATURES, MAX_FEATURES, "FeatureSet").is_ok());
+        assert!(check_count(MAX_FEATURES + 1, MAX_FEATURES, "FeatureSet").is_err());
+
+        let mut snap = MouseSnapshot {
+            status: ConnectionStatus::Connected,
+            transport_path: "receiver".into(),
+            device_index: 2,
+            generation: 1,
+            unit_id: Some("12345678".into()),
+            model_ids: vec![0x4079],
+            discovery_complete: true,
+            ..Default::default()
+        };
+        let first = snap.device_target().unwrap();
+        snap.generation += 1;
+        assert_ne!(snap.device_target().as_ref(), Some(&first));
+        snap.unit_id = Some("00000000".into());
+        assert!(snap.device_target().is_none());
     }
 
     #[test]
