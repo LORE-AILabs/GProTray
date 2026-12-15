@@ -38,12 +38,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::{autostart, cli};
 use crate::dpi_restore::{
-    next_check, recovery_decision, should_restore, DpiScope, RecoveryDecision, ScanReason,
-    EDIT_CHECKS_MS, RECOVERY_CHECKS_MS,
+    recovery_decision, should_restore, DpiScope, RecoveryCheck, RecoveryChecks, RecoveryDecision,
+    RecoveryOutcome, ScanReason,
 };
 use crate::editor_ui;
 use crate::hidpp::{EventSink, HidppEvent, REPORT_LONG, REPORT_SHORT};
-use crate::mouse::{feature, ConnectionStatus, DeviceTarget, MouseManager, MouseSnapshot, WriteTarget};
+use crate::mouse::{feature, ConnectionStatus, DeviceTarget, LiveDpiError, MouseManager, MouseSnapshot, WriteTarget};
 use crate::onboard::{DefaultDpiChange, LedEffect, OnboardProfile, ProfileEdit, ProfileRead, ProfileReadStatus, ProfileRevision};
 use crate::win_hid::str_to_utf16_z;
 
@@ -863,24 +863,20 @@ impl HidNotice {
 
 struct Recovery {
     started: Instant,
-    attempt: usize,
     scope: Option<DpiScope>,
     edit_target: Option<u16>,
-    previous_match: bool,
+    checks: RecoveryChecks,
     refresh_after: Option<ProfileRead>,
 }
 
 impl Recovery {
-    fn new(started: Instant, scope: Option<DpiScope>, edit_target: Option<u16>) -> Self {
-        Self { started, attempt: 0, scope, edit_target, previous_match: false, refresh_after: None }
-    }
-
-    fn delays(&self) -> &'static [u64] {
-        if self.edit_target.is_some() { EDIT_CHECKS_MS } else { RECOVERY_CHECKS_MS }
+    fn new(started: Instant, scope: Option<DpiScope>, edit_target: Option<u16>, previous_match: bool) -> Self {
+        let checks = RecoveryChecks::new(edit_target.is_some(), previous_match);
+        Self { started, scope, edit_target, checks, refresh_after: None }
     }
 
     fn remaining(&self) -> Duration {
-        Duration::from_millis(self.delays()[self.attempt]).saturating_sub(self.started.elapsed())
+        self.checks.delay().saturating_sub(self.started.elapsed())
     }
 }
 
@@ -902,52 +898,59 @@ fn check_recovery(
     state: &mut Recovery,
     hwnd: usize,
     snapshot: &Mutex<MouseSnapshot>,
-) -> Result<bool, String> {
-    let final_check = state.attempt + 1 == state.delays().len();
+) -> RecoveryCheck {
     let mut sample = mgr.read_live_dpi();
-    if !final_check && (sample.is_err() || sample.as_ref().is_ok_and(|(_, scope)| scope.is_none())) {
+    if state.checks.allows_rescan() && (sample.is_err() || sample.as_ref().is_ok_and(|(_, scope)| scope.is_none())) {
         publish_snapshot(hwnd, snapshot, mgr.scan_and_read());
-        sample = mgr.read_live_dpi();
+        let retry = mgr.read_live_dpi();
+        // An unavailable retry cannot supersede a genuine error from this check.
+        if !matches!((&sample, &retry), (Err(LiveDpiError::Failed(_)), Err(LiveDpiError::Unavailable(_)))) {
+            sample = retry;
+        }
     }
-    let (snap, scope) = sample.map_err(|e| e.to_string())?;
-    let current = snap.dpi.as_ref().map(|dpi| dpi.current).ok_or("現在の DPI を取得できません")?;
+    let (snap, scope) = match sample {
+        Ok(sample) => sample,
+        Err(LiveDpiError::Unavailable(_)) => return RecoveryCheck::Unavailable,
+        Err(LiveDpiError::Failed(error)) => return RecoveryCheck::Failed(error.to_string()),
+    };
+    let Some(current) = snap.dpi.as_ref().map(|dpi| dpi.current) else {
+        return RecoveryCheck::Failed("現在の DPI を取得できません".into());
+    };
     let initial = onboard_default_dpi(&snap);
     publish_snapshot(hwnd, snapshot, snap);
-    let scope = scope.ok_or("マウスまたはプロファイルを識別できません")?;
+    let Some(scope) = scope else {
+        return RecoveryCheck::Failed("マウスまたはプロファイルを識別できません".into());
+    };
     if state.scope.as_ref().is_some_and(|previous| *previous != scope) {
-        return Ok(true);
+        return RecoveryCheck::Finish;
     }
     state.scope = Some(scope.clone());
     let target = match state.edit_target {
         Some(dpi) => dpi,
-        None => match scope.load().map_err(|e| format!("保存 DPI の読み取りに失敗しました: {e}"))? {
-            Some(dpi) => dpi,
-            None => return Ok(true),
+        None => match scope.load() {
+            Ok(Some(dpi)) => dpi,
+            Ok(None) => return RecoveryCheck::Finish,
+            Err(e) => return RecoveryCheck::Failed(format!("保存 DPI の読み取りに失敗しました: {e}")),
         },
     };
 
-    let deadline = Duration::from_millis(*state.delays().last().expect("recovery checks"));
-    let final_check = final_check || state.started.elapsed() >= deadline;
-    match recovery_decision(current, target, state.previous_match, final_check, initial) {
-        RecoveryDecision::Wait => {
-            state.previous_match = true;
-            Ok(false)
-        }
-        RecoveryDecision::Finish => Ok(true),
+    let final_check = state.checks.final_check(state.started.elapsed());
+    match recovery_decision(current, target, state.checks.previous_match(), final_check, initial) {
+        RecoveryDecision::Wait => RecoveryCheck::Matched,
+        RecoveryDecision::Finish => RecoveryCheck::Finish,
         RecoveryDecision::Unstable => {
-            Err(format!("DPI の安定を確認できませんでした (期待: {target}, 実際: {current})"))
+            RecoveryCheck::Failed(format!("DPI の安定を確認できませんでした (期待: {target}, 実際: {current})"))
         }
         RecoveryDecision::Apply => {
             let updated = match mgr.set_scoped_dpi(target, &scope) {
                 Ok(snap) => snap,
                 Err(e) => {
                     publish_snapshot(hwnd, snapshot, mgr.scan_and_read());
-                    return Err(e.to_string());
+                    return RecoveryCheck::Failed(e.to_string());
                 }
             };
-            state.previous_match = true;
             publish_snapshot(hwnd, snapshot, updated);
-            Ok(false)
+            RecoveryCheck::Matched
         }
     }
 }
@@ -1033,30 +1036,17 @@ fn spawn_worker(
                 busy.store(true, Ordering::SeqCst);
                 if cmd.is_none() && scan.is_none() {
                     let state = recovery.as_mut().expect("recovery timer");
-                    let result = check_recovery(&mut mgr, state, hwnd_raw, &snapshot);
-                    if result.is_err() {
-                        state.previous_match = false;
-                    }
-                    let refresh_after = state.refresh_after;
-                    let next = next_check(state.delays(), state.attempt, state.started.elapsed());
-                    match (result, next) {
-                        (Ok(true), _) => {
-                            recovery = None;
-                            set_restore_status(&restore_status, RestoreStatus::Idle);
-                            if let Some(read) = refresh_after {
-                                mgr.invalidate_connection();
-                                publish_snapshot(hwnd_raw, &snapshot, mgr.scan(read));
-                            }
+                    let check = check_recovery(&mut mgr, state, hwnd_raw, &snapshot);
+                    if let RecoveryOutcome::Complete(result) = state.checks.advance(check, state.started.elapsed()) {
+                        let refresh_after = state.refresh_after;
+                        recovery = None;
+                        let status = if result.is_ok() { RestoreStatus::Idle } else { RestoreStatus::Failed };
+                        set_restore_status(&restore_status, status);
+                        if let Some(read) = refresh_after {
+                            mgr.invalidate_connection();
+                            publish_snapshot(hwnd_raw, &snapshot, mgr.scan(read));
                         }
-                        (_, Some(attempt)) => state.attempt = attempt,
-                        (result, None) => {
-                            recovery = None;
-                            set_restore_status(&restore_status, RestoreStatus::Failed);
-                            let reason = result.err().unwrap_or_else(|| "制限時間内に DPI が安定しませんでした".into());
-                            if let Some(read) = refresh_after {
-                                mgr.invalidate_connection();
-                                publish_snapshot(hwnd_raw, &snapshot, mgr.scan(read));
-                            }
+                        if let Err(reason) = result {
                             post_feedback(hwnd_raw, &pending_feedback, false, format!("DPI 自動復元失敗: {reason}"));
                         }
                     }
@@ -1103,7 +1093,7 @@ fn spawn_worker(
                     {
                         // Resume can initially expose the receiver before the mouse is ready.
                         mgr.prepare_resume();
-                        let mut state = Recovery::new(occurred, None, None);
+                        let mut state = Recovery::new(occurred, None, None, false);
                         state.refresh_after = Some(read);
                         recovery = Some(state);
                         set_restore_status(&restore_status, RestoreStatus::Checking);
@@ -1143,7 +1133,7 @@ fn spawn_worker(
                             && should_restore(reason, &before, &snap, reconnected)
                             && (recovery.is_none() || reason == ScanReason::Resume || new_target)
                         {
-                            recovery = Some(Recovery::new(Instant::now(), scope, None));
+                            recovery = Some(Recovery::new(Instant::now(), scope, None, false));
                             set_restore_status(&restore_status, RestoreStatus::Checking);
                         }
                         publish_snapshot(hwnd_raw, &snapshot, snap);
@@ -1371,9 +1361,8 @@ fn spawn_worker(
                                     .map(|(scope, dpi)| scope.save(dpi))
                                     .transpose();
                                 if let Some((scope, dpi)) = DpiScope::from_snapshot(&snap).zip(preserve) {
-                                    let mut state = Recovery::new(Instant::now(), Some(scope), Some(dpi));
-                                    state.previous_match = snap.dpi.as_ref().is_some_and(|d| d.current == dpi);
-                                    recovery = Some(state);
+                                    let previous_match = snap.dpi.as_ref().is_some_and(|d| d.current == dpi);
+                                    recovery = Some(Recovery::new(Instant::now(), Some(scope), Some(dpi), previous_match));
                                     set_restore_status(&restore_status, RestoreStatus::Checking);
                                 }
                                 publish_snapshot(hwnd_raw, &snapshot, snap);

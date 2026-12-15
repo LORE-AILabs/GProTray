@@ -263,6 +263,29 @@ fn target_changed() -> Error {
     Error::Other("操作対象のマウスまたはプロファイルが変わりました。状態を再読み込みしてください".into())
 }
 
+#[derive(Debug)]
+pub enum LiveDpiError {
+    Unavailable(Error),
+    Failed(Error),
+}
+
+impl LiveDpiError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Unavailable(error) | Self::Failed(error) => error,
+        }
+    }
+}
+
+impl From<Error> for LiveDpiError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Timeout | Error::Disconnected | Error::ReadInterrupted => Self::Unavailable(error),
+            _ => Self::Failed(error),
+        }
+    }
+}
+
 fn marketing_name(pid: u16) -> Option<&'static str> {
     match pid {
         0x4079 | 0xC088 | 0xAADF => Some("G PRO Wireless"),
@@ -596,7 +619,7 @@ impl MouseManager {
         let confirmed = tr.with_read_budget(&budget, || {
             read_receiver_slot_wpid(tr, snap.device_index).is_some_and(|pid| G_PRO_WIRELESS_PIDS.contains(&pid))
                 || (tr.ping(snap.device_index, PROBE_TIMEOUT).is_ok()
-                    && cached_identity_matches(tr, snap, snap.protocol.unwrap_or_default()))
+                    && read_cached_identity(tr, snap, snap.protocol.unwrap_or_default()).is_ok())
         });
         self.pending_notifications.insert(path.clone());
         if confirmed {
@@ -634,8 +657,9 @@ impl MouseManager {
         let result = tr.with_read_budget(budget, || {
             if let Some(target) = expected {
                 verify_device(tr, &snap, target, PROBE_TIMEOUT)?;
-            } else if !cached_identity_matches(tr, &snap, snap.protocol.ok_or(Error::Disconnected)?) {
-                return Err(target_changed());
+            } else {
+                read_cached_identity(tr, &snap, snap.protocol.ok_or(Error::Disconnected)?)
+                    .map_err(LiveDpiError::into_error)?;
             }
             snap.warnings.clear();
             refresh_state(tr, &mut snap, read);
@@ -649,13 +673,11 @@ impl MouseManager {
     }
 
     /// Refreshes the selected profile and live DPI using cached feature indices.
-    pub fn read_live_dpi(&mut self) -> Result<(MouseSnapshot, Option<DpiScope>)> {
+    pub fn read_live_dpi(&mut self) -> std::result::Result<(MouseSnapshot, Option<DpiScope>), LiveDpiError> {
         let (tr, mut snap) = self.connected_target()?;
         let budget = ReadBudget::new(SCAN_TIMEOUT, &self.stop);
         let result = tr.with_read_budget(&budget, || {
-            if !cached_identity_matches(tr, &snap, snap.protocol.ok_or(Error::Disconnected)?) {
-                return Err(target_changed());
-            }
+            read_cached_identity(tr, &snap, snap.protocol.ok_or(Error::Disconnected)?)?;
             let idx = snap.device_index;
             let dpi = snap.dpi.as_mut().ok_or(Error::Unsupported(feature::ADJUSTABLE_DPI))?;
             dpi.current = read_current_dpi(tr, idx, &snap.features, dpi.feature_id)?;
@@ -1537,10 +1559,18 @@ fn identity_matches(snap: &MouseSnapshot, protocol: (u8, u8), index: u8, unit: &
         && snap.features.get(&feature::DEVICE_INFO).is_some_and(|f| f.index == index)
 }
 
-fn cached_identity_matches(tr: &Transport, snap: &MouseSnapshot, protocol: (u8, u8)) -> bool {
-    read_root_identity(tr, snap.device_index, PROBE_TIMEOUT).is_ok_and(|(index, unit, models)| {
-        identity_matches(snap, protocol, index, &unit, &models)
-    })
+fn read_cached_identity(tr: &Transport, snap: &MouseSnapshot, protocol: (u8, u8)) -> std::result::Result<(), LiveDpiError> {
+    verify_cached_identity(snap, protocol, read_root_identity(tr, snap.device_index, PROBE_TIMEOUT))
+}
+
+fn verify_cached_identity(
+    snap: &MouseSnapshot, protocol: (u8, u8), identity: Result<(u8, String, Vec<u16>)>,
+) -> std::result::Result<(), LiveDpiError> {
+    let (index, unit, models) = identity.map_err(LiveDpiError::Unavailable)?;
+    if !identity_matches(snap, protocol, index, &unit, &models) {
+        return Err(LiveDpiError::Failed(target_changed()));
+    }
+    Ok(())
 }
 
 fn refresh_state(tr: &Transport, snap: &mut MouseSnapshot, read: ProfileRead) {
@@ -1740,6 +1770,40 @@ fn read_report_rate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_identity_read_failure_is_unavailable() {
+        let snap = MouseSnapshot::default();
+        assert!(matches!(
+            verify_cached_identity(&snap, (2, 0), Err(Error::Timeout)),
+            Err(LiveDpiError::Unavailable(Error::Timeout)),
+        ));
+    }
+
+    #[test]
+    fn cached_identity_readback_detects_changes() {
+        let protocol = (2, 0);
+        let snap = MouseSnapshot {
+            discovery_complete: true,
+            protocol: Some(protocol),
+            unit_id: Some("abcd1234".into()),
+            model_ids: vec![0x4079, 0xc088],
+            features: BTreeMap::from([(feature::DEVICE_INFO, FeatureEntry {
+                id: feature::DEVICE_INFO, index: 3, flags: 0, version: 0,
+            })]),
+            ..Default::default()
+        };
+        let identity = Ok((3, "abcd1234".into(), vec![0x4079, 0xc088]));
+        assert!(verify_cached_identity(&snap, protocol, identity).is_ok());
+        for (index, unit, models) in [
+            (3, "abcd1235", vec![0x4079, 0xc088]),
+            (3, "abcd1234", vec![0x4093]),
+            (4, "abcd1234", vec![0x4079, 0xc088]),
+        ] {
+            let result = verify_cached_identity(&snap, protocol, Ok((index, unit.into(), models)));
+            assert!(matches!(result, Err(LiveDpiError::Failed(error)) if error.to_string() == target_changed().to_string()));
+        }
+    }
 
     #[test]
     fn receiver_probes_keep_sparse_pairings_and_search_unknown_slots() {

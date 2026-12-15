@@ -137,8 +137,9 @@ pub fn should_restore(
     }
 }
 
-pub const RECOVERY_CHECKS_MS: &[u64] = &[500, 1500, 3000, 5000, 10_000, 11_000];
-pub const EDIT_CHECKS_MS: &[u64] = &[500, 1500, 2500];
+const RECOVERY_CHECKS_MS: &[u64] = &[500, 1500, 3000, 5000, 10_000, 11_000];
+const EDIT_CHECKS_MS: &[u64] = &[500, 1500, 2500];
+const UNAVAILABLE_CHECKS_MS: &[u64] = &[15_000, 20_000, 30_000, 45_000, 59_000];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecoveryDecision {
@@ -174,13 +175,122 @@ pub fn recovery_decision(
     }
 }
 
-pub fn next_check(delays: &[u64], attempted: usize, elapsed: Duration) -> Option<usize> {
+fn next_check(delays: &[u64], attempted: usize, elapsed: Duration) -> Option<usize> {
     let remaining = delays.get(attempted + 1..)?;
     let next = remaining
         .iter()
         .position(|&ms| Duration::from_millis(ms) > elapsed);
     next.map(|index| attempted + 1 + index)
         .or_else(|| (!remaining.is_empty()).then_some(delays.len() - 1))
+}
+
+pub enum RecoveryCheck {
+    Matched,
+    Finish,
+    Unavailable,
+    Failed(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    Retry,
+    Complete(Result<(), String>),
+}
+
+enum RecoveryProgress {
+    Pending,
+    Matched,
+    Failed(String),
+}
+
+enum RecoveryAttempt {
+    Normal(usize),
+    Delayed(usize),
+    Confirmation(Duration),
+}
+
+pub struct RecoveryChecks {
+    edit: bool,
+    attempt: RecoveryAttempt,
+    progress: RecoveryProgress,
+}
+
+impl RecoveryChecks {
+    pub fn new(edit: bool, previous_match: bool) -> Self {
+        Self {
+            edit,
+            attempt: RecoveryAttempt::Normal(0),
+            progress: if previous_match { RecoveryProgress::Matched } else { RecoveryProgress::Pending },
+        }
+    }
+
+    fn normal_delays(&self) -> &'static [u64] {
+        if self.edit { EDIT_CHECKS_MS } else { RECOVERY_CHECKS_MS }
+    }
+
+    pub fn delay(&self) -> Duration {
+        match self.attempt {
+            RecoveryAttempt::Normal(attempt) => Duration::from_millis(self.normal_delays()[attempt]),
+            RecoveryAttempt::Delayed(attempt) => Duration::from_millis(UNAVAILABLE_CHECKS_MS[attempt]),
+            RecoveryAttempt::Confirmation(delay) => delay,
+        }
+    }
+
+    pub fn previous_match(&self) -> bool {
+        matches!(self.progress, RecoveryProgress::Matched)
+    }
+
+    pub fn allows_rescan(&self) -> bool {
+        match self.attempt {
+            RecoveryAttempt::Normal(attempt) => attempt + 1 < self.normal_delays().len(),
+            RecoveryAttempt::Delayed(_) => true,
+            RecoveryAttempt::Confirmation(_) => false,
+        }
+    }
+
+    pub fn final_check(&self, elapsed: Duration) -> bool {
+        match self.attempt {
+            RecoveryAttempt::Normal(attempt) => {
+                let delays = self.normal_delays();
+                let final_attempt = delays.len() - 1;
+                attempt == final_attempt || elapsed >= Duration::from_millis(delays[final_attempt])
+            }
+            RecoveryAttempt::Delayed(_) => false,
+            RecoveryAttempt::Confirmation(_) => true,
+        }
+    }
+
+    pub fn advance(&mut self, check: RecoveryCheck, elapsed: Duration) -> RecoveryOutcome {
+        match check {
+            RecoveryCheck::Matched => self.progress = RecoveryProgress::Matched,
+            RecoveryCheck::Finish => return RecoveryOutcome::Complete(Ok(())),
+            RecoveryCheck::Unavailable => {}
+            RecoveryCheck::Failed(reason) => self.progress = RecoveryProgress::Failed(reason),
+        }
+
+        let next = match self.attempt {
+            RecoveryAttempt::Normal(attempt) => next_check(self.normal_delays(), attempt, elapsed)
+                .map(RecoveryAttempt::Normal)
+                .or_else(|| (!self.edit && matches!(self.progress, RecoveryProgress::Pending))
+                    .then_some(RecoveryAttempt::Delayed(0))),
+            RecoveryAttempt::Delayed(attempt) => match self.progress {
+                RecoveryProgress::Pending => next_check(UNAVAILABLE_CHECKS_MS, attempt, elapsed)
+                    .map(RecoveryAttempt::Delayed),
+                // A late first sample gets the same independent readback as a normal match or apply.
+                RecoveryProgress::Matched => Some(RecoveryAttempt::Confirmation(elapsed + Duration::from_secs(1))),
+                RecoveryProgress::Failed(_) => None,
+            },
+            RecoveryAttempt::Confirmation(_) => None,
+        };
+        if let Some(attempt) = next {
+            self.attempt = attempt;
+            return RecoveryOutcome::Retry;
+        }
+        RecoveryOutcome::Complete(match &self.progress {
+            RecoveryProgress::Failed(reason) => Err(reason.clone()),
+            RecoveryProgress::Pending | RecoveryProgress::Matched => Ok(()),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -250,5 +360,65 @@ mod tests {
         assert_eq!(recovery_decision(1200, 1600, true, false, Some(800)), Finish);
         assert_eq!(recovery_decision(800, 1600, true, true, Some(800)), Unstable);
         assert_eq!(recovery_decision(1600, 1600, false, true, Some(800)), Unstable);
+    }
+
+    #[test]
+    fn confirmed_match_finishes_quietly_after_transient_reads() {
+        let mut checks = RecoveryChecks::new(false, false);
+        assert_eq!(checks.advance(RecoveryCheck::Matched, checks.delay()), RecoveryOutcome::Retry);
+        for &ms in &RECOVERY_CHECKS_MS[1..RECOVERY_CHECKS_MS.len() - 1] {
+            let elapsed = Duration::from_millis(ms);
+            assert_eq!(checks.delay(), elapsed);
+            assert_eq!(checks.advance(RecoveryCheck::Unavailable, elapsed), RecoveryOutcome::Retry);
+            assert!(checks.previous_match());
+        }
+        assert!(checks.final_check(checks.delay()));
+        assert_eq!(checks.advance(RecoveryCheck::Unavailable, checks.delay()), RecoveryOutcome::Complete(Ok(())));
+    }
+
+    #[test]
+    fn transient_only_reads_extend_recovery_and_finish_quietly() {
+        let mut checks = RecoveryChecks::new(false, false);
+        for &ms in RECOVERY_CHECKS_MS.iter().chain(UNAVAILABLE_CHECKS_MS.iter()) {
+            let elapsed = Duration::from_millis(ms);
+            assert_eq!(checks.delay(), elapsed);
+            let outcome = checks.advance(RecoveryCheck::Unavailable, elapsed);
+            if Some(&ms) == UNAVAILABLE_CHECKS_MS.last() {
+                assert_eq!(outcome, RecoveryOutcome::Complete(Ok(())));
+            } else {
+                assert_eq!(outcome, RecoveryOutcome::Retry);
+            }
+        }
+        assert!(checks.delay() > Duration::from_secs(11));
+    }
+
+    #[test]
+    fn transient_reads_keep_an_earlier_failure_and_the_normal_deadline() {
+        let mut checks = RecoveryChecks::new(false, false);
+        let reason = "apply failed".to_string();
+        assert_eq!(checks.advance(RecoveryCheck::Failed(reason.clone()), checks.delay()), RecoveryOutcome::Retry);
+        while checks.delay() < Duration::from_secs(11) {
+            assert_eq!(checks.advance(RecoveryCheck::Unavailable, checks.delay()), RecoveryOutcome::Retry);
+        }
+        assert_eq!(checks.delay(), Duration::from_secs(11));
+        assert_eq!(checks.advance(RecoveryCheck::Unavailable, checks.delay()), RecoveryOutcome::Complete(Err(reason)));
+    }
+
+    #[test]
+    fn a_late_readable_sample_can_apply_then_get_one_final_readback() {
+        let mut checks = RecoveryChecks::new(false, false);
+        for &ms in RECOVERY_CHECKS_MS {
+            let elapsed = Duration::from_millis(ms);
+            assert_eq!(checks.delay(), elapsed);
+            assert_eq!(checks.advance(RecoveryCheck::Unavailable, elapsed), RecoveryOutcome::Retry);
+        }
+        let elapsed = checks.delay();
+        assert_eq!(elapsed, Duration::from_secs(15));
+        assert!(!checks.final_check(elapsed));
+        assert_eq!(recovery_decision(800, 1600, checks.previous_match(), checks.final_check(elapsed), Some(800)), RecoveryDecision::Apply);
+        assert_eq!(checks.advance(RecoveryCheck::Matched, elapsed), RecoveryOutcome::Retry);
+        assert_eq!(checks.delay(), elapsed + Duration::from_secs(1));
+        assert!(checks.final_check(checks.delay()));
+        assert_eq!(checks.advance(RecoveryCheck::Unavailable, checks.delay()), RecoveryOutcome::Complete(Ok(())));
     }
 }
